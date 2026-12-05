@@ -200,6 +200,11 @@ def _is_live(link: FormLink, now: datetime) -> bool:
     return link.consumed_at is None and link.expires_at > now
 
 
+def _target_advisory_lock_key(target: str) -> int:
+    digest = hashlib.sha256(target.encode("utf-8")).digest()
+    return int.from_bytes(digest[:8], "big", signed=True)
+
+
 class SqliteFormLinks:
     """Form link store in a service-owned SQLite file."""
 
@@ -474,6 +479,10 @@ class PostgresFormLinks:
         async with self._pool.acquire() as conn:
             async with conn.transaction():
                 await conn.execute(
+                    "SELECT pg_advisory_xact_lock($1)",
+                    _target_advisory_lock_key(target),
+                )
+                await conn.execute(
                     "UPDATE secret_form_links SET consumed_at = $1 "
                     "WHERE target = $2 AND consumed_at IS NULL",
                     now_dt,
@@ -517,30 +526,21 @@ class PostgresFormLinks:
         async with self._pool.acquire() as conn:
             async with conn.transaction():
                 row = await conn.fetchrow(
-                    "SELECT * FROM secret_form_links WHERE token_hash = $1",
+                    """
+                    UPDATE secret_form_links
+                    SET consumed_at = $1
+                    WHERE token_hash = $2
+                      AND consumed_at IS NULL
+                      AND expires_at > $1
+                    RETURNING *
+                    """,
+                    now_dt,
                     digest,
                 )
                 if row is None:
                     raise LinkNotFound("link is not live")
-                link = _row_to_link(row, sqlite=False)
-                if not _is_live(link, now_dt):
-                    raise LinkNotFound("link is not live")
-                await conn.execute(
-                    "UPDATE secret_form_links SET consumed_at = $1 WHERE token_hash = $2",
-                    now_dt,
-                    digest,
-                )
-        return FormLink(
-            target=link.target,
-            form=link.form,
-            issued_for=link.issued_for,
-            context=link.context,
-            expires_at=link.expires_at,
-            consumed_at=now_dt,
-            attempts=link.attempts,
-            created_by=link.created_by,
-            created_at=link.created_at,
-        )
+        link = _row_to_link(row, sqlite=False)
+        return link
 
     async def fail(self, token: str) -> int:
         await self._ensure_schema()
@@ -549,24 +549,24 @@ class PostgresFormLinks:
         async with self._pool.acquire() as conn:
             async with conn.transaction():
                 row = await conn.fetchrow(
-                    "SELECT * FROM secret_form_links WHERE token_hash = $1",
+                    """
+                    UPDATE secret_form_links
+                    SET attempts = attempts + 1,
+                        consumed_at = CASE
+                            WHEN secret_form_links.attempts + 1 >= 5 THEN $1
+                            ELSE NULL
+                        END
+                    WHERE token_hash = $2
+                      AND consumed_at IS NULL
+                      AND expires_at > $1
+                    RETURNING attempts
+                    """,
+                    now_dt,
                     digest,
                 )
                 if row is None:
                     raise LinkNotFound("link is not live")
-                link = _row_to_link(row, sqlite=False)
-                if not _is_live(link, now_dt):
-                    raise LinkNotFound("link is not live")
-                attempts = link.attempts + 1
-                consumed = now_dt if attempts >= 5 else None
-                await conn.execute(
-                    "UPDATE secret_form_links SET attempts = $1, consumed_at = $2 "
-                    "WHERE token_hash = $3",
-                    attempts,
-                    consumed,
-                    digest,
-                )
-        return attempts
+        return int(row["attempts"])
 
     async def purge(self, older_than: datetime) -> int:
         await self._ensure_schema()

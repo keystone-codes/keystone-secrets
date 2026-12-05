@@ -229,11 +229,20 @@ async def test_invalid_links_look_the_same(tmp_path: Path) -> None:
         secret_fields=[SECRET_FIELD],
     )
     await links.consume(token_consumed)
+    token_unknown_form = await links.create(
+        "profile:unknown",
+        "no-such-form",
+        issued_for=None,
+        context=None,
+        created_by="test",
+        secret_fields=[SECRET_FIELD],
+    )
     unknown = await _get(handler, "not-a-real-token")
     expired = await _get(handler, token_expired)
     consumed = await _get(handler, token_consumed)
+    bad_form = await _get(handler, token_unknown_form)
     assert unknown.status == 404
-    assert unknown.html == expired.html == consumed.html
+    assert unknown.html == expired.html == consumed.html == bad_form.html
 
 
 @pytest.mark.asyncio
@@ -406,6 +415,7 @@ async def test_failed_check_keeps_link_and_counts(tmp_path: Path) -> None:
     assert statuses == [422, 422, 422, 422]
     assert last.status == 410
     assert await links.peek(token) is None
+    _assert_security(dict(last.headers))
 
 
 @pytest.mark.asyncio
@@ -424,10 +434,13 @@ async def test_save_exception_keeps_link(tmp_path: Path) -> None:
     async def boom(_link, _values) -> Saved:
         raise RuntimeError("storage down")
 
+    before = await links.peek(token)
+    assert before is not None and before.attempts == 0
     nonce, csrf = await _form(handler, token)
     with pytest.raises(RuntimeError, match="storage down"):
         await _submit(handler, token, nonce, csrf, boom)
-    assert await links.peek(token) is not None
+    after = await links.peek(token)
+    assert after is not None and after.attempts == 0
 
 
 @pytest.mark.asyncio
@@ -457,6 +470,7 @@ async def test_form_page_is_self_contained(tmp_path: Path) -> None:
     assert 'type="password"' in html
     assert 'autocomplete="off"' in html
     assert f'name="{SECRET_FIELD}"' in html
+    assert "readonly" in lowered
 
 
 @pytest.mark.asyncio
@@ -624,6 +638,7 @@ async def test_rate_limit(tmp_path: Path) -> None:
     tick += 0.01
     over = await _submit(handler, token, nonce, csrf, save)
     assert over.status == 429
+    _assert_security(dict(over.headers))
 
 
 @pytest.mark.asyncio
@@ -939,7 +954,6 @@ async def test_rejects_body_too_large_and_bad_fields(tmp_path: Path) -> None:
     long_body = ("csrf=" + csrf + "&S=" + "x" * 5).encode()
     too_long = await _submit(handler, token, nonce, csrf, _noop, body=long_body)
     assert too_long.status == 400
-    big = b"x" * (16 * 1024 + 1)
     huge_handler = FormHandler(
         links=links,
         specs={FORM_KEY: _spec()},
@@ -948,7 +962,8 @@ async def test_rejects_body_too_large_and_bad_fields(tmp_path: Path) -> None:
         path_prefix="/creds/",
     )
     nonce2, csrf2 = await _form(huge_handler, token)
-    bad_ct = await _submit(
+    big = b"x" * (16 * 1024 + 1)
+    too_big = await _submit(
         huge_handler,
         token,
         nonce2,
@@ -957,12 +972,28 @@ async def test_rejects_body_too_large_and_bad_fields(tmp_path: Path) -> None:
         headers={
             "host": "box.example",
             "origin": ORIGIN,
-            "content-type": "text/plain",
+            "content-type": "application/x-www-form-urlencoded",
             "cookie": f"__Host-ks_form={nonce2}",
         },
         body=big,
     )
-    assert bad_ct.status == 400
+    assert too_big.status == 400
+    dup_body = f"csrf={csrf}&{SECRET_FIELD}=a&{SECRET_FIELD}=b".encode()
+    duplicate = await _submit(
+        handler,
+        token,
+        nonce,
+        csrf,
+        _noop,
+        headers={
+            "host": "box.example",
+            "origin": ORIGIN,
+            "content-type": "application/x-www-form-urlencoded",
+            "cookie": f"__Host-ks_form={nonce}",
+        },
+        body=dup_body,
+    )
+    assert duplicate.status == 400
     empty = await _submit(
         handler,
         token,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 import secrets
 import stat
@@ -191,6 +192,68 @@ async def test_attempts_check_sqlite(tmp_path: Path) -> None:
             (token_hash(token),),
         )
     conn.close()
+
+
+async def test_postgres_parallel_mutations(pg_dsn: str, clean_form_table: None) -> None:
+    conn = await asyncpg.connect(pg_dsn)
+    await install_form_links_schema(conn)
+    await conn.close()
+    pool = await asyncpg.create_pool(pg_dsn, min_size=4, max_size=4)
+    assert pool is not None
+    links = PostgresFormLinks(pool)
+
+    consume_token = await links.create(
+        "race:consume",
+        FORM_KEY,
+        issued_for=None,
+        context=None,
+        created_by="test",
+        secret_fields=[SECRET_FIELD],
+    )
+    consume_outcomes = await asyncio.gather(
+        links.consume(consume_token),
+        links.consume(consume_token),
+        return_exceptions=True,
+    )
+    wins = [item for item in consume_outcomes if not isinstance(item, BaseException)]
+    losses = [item for item in consume_outcomes if isinstance(item, LinkNotFound)]
+    assert len(wins) == 1
+    assert len(losses) == 1
+
+    fail_token = await links.create(
+        "race:fail",
+        FORM_KEY,
+        issued_for=None,
+        context=None,
+        created_by="test",
+        secret_fields=[SECRET_FIELD],
+    )
+    a, b = await asyncio.gather(links.fail(fail_token), links.fail(fail_token))
+    assert sorted([a, b]) == [1, 2]
+
+    create_outcomes = await asyncio.gather(
+        links.create(
+            "race:create",
+            FORM_KEY,
+            issued_for=None,
+            context=None,
+            created_by="test",
+            secret_fields=[SECRET_FIELD],
+        ),
+        links.create(
+            "race:create",
+            FORM_KEY,
+            issued_for=None,
+            context=None,
+            created_by="test",
+            secret_fields=[SECRET_FIELD],
+        ),
+    )
+    live = [await links.peek(token) is not None for token in create_outcomes]
+    assert live.count(True) == 1
+    assert live.count(False) == 1
+
+    await pool.close()
 
 
 async def test_attempts_check_postgres(pg_dsn: str, clean_form_table: None) -> None:

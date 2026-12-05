@@ -88,14 +88,17 @@ MAX = 16 * 1024
 
 
 async def read_body(request: Request) -> bytes:
-    size = 0
-    chunks: list[bytes] = []
+    buf = bytearray()
     async for chunk in request.stream():
-        size += len(chunk)
-        if size > MAX + 1:
+        room = (MAX + 1) - len(buf)
+        if room <= 0:
             break
-        chunks.append(chunk)
-    return b"".join(chunks)
+        if len(chunk) <= room:
+            buf.extend(chunk)
+        else:
+            buf.extend(chunk[:room])
+            break
+    return bytes(buf)
 
 
 # links = await SqliteFormLinks.open("service.sqlite3")
