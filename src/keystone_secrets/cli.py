@@ -141,6 +141,10 @@ async def _cmd_schema_install(args: argparse.Namespace) -> int:
     backend = _backend_name(args)
     if backend == "local-sqlite":
         return _install_sqlite(args)
+    if backend == "vault":
+        if _sqlite_path(args):
+            return _install_sqlite(args)
+        backend = "local-postgres"
     if backend != "local-postgres":
         print(f"unknown backend: {backend}", file=sys.stderr)
         return 2
@@ -190,6 +194,9 @@ def _install_sqlite(args: argparse.Namespace) -> int:
 
 async def _cmd_rekey(store: object, old_key_path: str) -> int:
     try:
+        health = await store.health()  # type: ignore[attr-defined]
+        if health.backend == "vault":
+            print("nothing to do: values are kept in Vault", file=sys.stderr)
         old_key = _read_private_file(old_key_path).strip("\n")
         report = await store.rekey(old_key)  # type: ignore[attr-defined]
     except (_CliError, KeyTooShort, SecretsError) as exc:
@@ -273,7 +280,7 @@ def _common_parser() -> argparse.ArgumentParser:
     )
     common.add_argument(
         "--backend",
-        choices=["local-postgres", "local-sqlite"],
+        choices=["local-postgres", "local-sqlite", "vault"],
         default=argparse.SUPPRESS,
         help="Store backend (default: SECRETS_BACKEND or local-postgres)",
     )
@@ -544,6 +551,8 @@ async def _open_tokens(args: argparse.Namespace):
     from keystone_secrets.server.tokens import PostgresTokenRegistry, SqliteTokenRegistry
 
     backend = _backend_name(args)
+    if backend == "vault":
+        backend = "local-sqlite" if _sqlite_path(args) else "local-postgres"
     if backend == "local-sqlite":
         path = _sqlite_path(args)
         if not path:

@@ -70,6 +70,10 @@ class SecretUnreadable(SecretsError):
     """Ciphertext cannot be opened with the current master key."""
 
 
+class StoreUnavailable(SecretsError):
+    """The secret store or an external value backend is unreachable."""
+
+
 class SchemaMissing(SecretsError):
     """Required database tables are absent."""
 

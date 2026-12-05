@@ -309,7 +309,7 @@ wheels = [
 
 [[package]]
 name = "keystone-secrets"
-version = "0.2.0"
+version = "0.3.0"
 source = { editable = "." }
 dependencies = [
     { name = "anyio" },
@@ -329,6 +329,9 @@ server = [
     { name = "starlette" },
     { name = "uvicorn" },
 ]
+vault = [
+    { name = "httpx" },
+]
 
 [package.dev-dependencies]
 dev = [
@@ -345,13 +348,14 @@ requires-dist = [
     { name = "anyio", specifier = ">=4" },
     { name = "asyncpg", marker = "extra == 'postgres'", specifier = ">=0.30" },
     { name = "cryptography", specifier = ">=43" },
+    { name = "httpx", marker = "extra == 'vault'", specifier = ">=0.27" },
     { name = "pyjwt", extras = ["crypto"], marker = "extra == 'server'", specifier = ">=2.8" },
     { name = "pytest", marker = "extra == 'conformance'", specifier = ">=8" },
     { name = "pytest-asyncio", marker = "extra == 'conformance'", specifier = ">=0.24" },
     { name = "starlette", marker = "extra == 'server'", specifier = ">=0.40" },
     { name = "uvicorn", marker = "extra == 'server'", specifier = ">=0.30" },
 ]
-provides-extras = ["postgres", "conformance", "server"]
+provides-extras = ["postgres", "conformance", "server", "vault"]
 
 [package.metadata.requires-dev]
 dev = [

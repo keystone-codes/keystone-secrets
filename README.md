@@ -44,6 +44,28 @@ fields = await store.use(ref, purpose="webhook", caller=caller, on_behalf_of=Non
 await store.close()
 ```
 
+## vault (0.3.0)
+
+When `SECRETS_BACKEND=vault`, secret **values** live in HashiCorp Vault KV v2 (AppRole login).
+Bindings, versions, audit, and `public` fields stay in Postgres or SQLite like any local backend.
+The master key is still required (audit person hashing, form CSRF, key check). Changing the value
+backend does **not** migrate existing ciphertext: re-enter secrets manually.
+
+Environment (see also the Docker image section):
+
+| Variable | Meaning |
+|----------|---------|
+| `VAULT_ADDR` | Vault base URL |
+| `VAULT_ROLE_ID` | AppRole role id |
+| `VAULT_SECRET_ID_FILE` | File mode `600` with the AppRole secret id |
+| `VAULT_MOUNT` | KV mount (default `secret`) |
+
+KV path shape: `<mount>/<ns>/<scope>/<scope_id or "-">/<name>`, with a single-segment namespace
+expanded to two segments (`keystone` → `keystone/_/`). Example policy paths:
+`<mount>/data/keystone/_/*`, `<mount>/data/stdio-box/*`.
+
+Install with `pip install 'keystone-secrets[vault]'` or `uv sync --extra vault`.
+
 ## local-sqlite
 
 One database file for `stdio-box` and for a secrets service that has no Postgres. The file is
@@ -173,9 +195,13 @@ the container; the process logs a warning when that path is used.
 |---|---|
 | `SECRETS_KEY_FILE` | Master key file for `serve` |
 | `SECRETS_KEY_ENV` | Name of the variable that holds the master key for `serve` |
-| `SECRETS_BACKEND` | `local-postgres` (default) or `local-sqlite` |
+| `SECRETS_BACKEND` | `local-postgres` (default), `local-sqlite`, or `vault` |
 | `SECRETS_SQLITE_PATH` | SQLite file (`--db`) |
 | `SECRETS_DATABASE_URL` | Postgres URL |
+| `VAULT_ADDR` | Vault URL when `SECRETS_BACKEND=vault` |
+| `VAULT_ROLE_ID` | AppRole role id |
+| `VAULT_SECRET_ID_FILE` | AppRole secret id file (mode `600`) |
+| `VAULT_MOUNT` | KV mount (default `secret`) |
 | `SECRETS_IDENTITY_JWKS_URL` | Gateway JWKS. Set together with the issuer, or leave both unset |
 | `SECRETS_IDENTITY_ISSUER` | Expected `iss`, compared with one trailing slash stripped |
 
