@@ -174,6 +174,14 @@ def test_audit_query_matches_filter() -> None:
     assert names == expected
 
 
+def test_error_codes_match_wire() -> None:
+    from keystone_secrets.wire import ERROR_STATUS
+
+    spec = _load_spec()
+    codes = set(spec["components"]["schemas"]["Error"]["properties"]["code"]["enum"])
+    assert codes == set(ERROR_STATUS)
+
+
 def test_audit_event_enum_matches_sqlite_ddl() -> None:
     spec = _load_spec()
     yaml_events = set(spec["components"]["schemas"]["AuditEvent"]["properties"]["event"]["enum"])

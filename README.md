@@ -89,7 +89,79 @@ re-entering secrets.
 `KEYSTONE_SECRETS_KEY` or `--key-file`.
 
 Exit codes: `0` ok, `1` store error, `2` usage, `3` rekey with unreadable rows. The CLI does
-not print keys or secret values.
+not print keys or secret values. `serve` and `tokens` are described under Secrets service.
+
+## Secrets service
+
+`keystone-secrets serve` is a separate process for a contour that does not run `keystone`.
+It speaks protocol v1. The same core can be embedded in another ASGI application; the
+Starlette wrapper is only one caller.
+
+```bash
+keystone-secrets --backend local-sqlite --db /var/lib/secrets/secrets.sqlite3 schema install
+keystone-secrets --backend local-sqlite --db /var/lib/secrets/secrets.sqlite3 \
+  tokens issue --name stdio-box --ns stdio-box --grant write,read-meta,bind,use,audit \
+  --out /var/lib/secrets/stdio-box.token
+SECRETS_KEY_FILE=/var/lib/secrets/master.key \
+  keystone-secrets --backend local-sqlite --db /var/lib/secrets/secrets.sqlite3 \
+  serve --listen 0.0.0.0:8080
+```
+
+The master key for `serve` comes from exactly one place: `--key-file` / `SECRETS_KEY_FILE`
+(mode `600`, owned by you) or `--key-env <NAME>` / `SECRETS_KEY_ENV`. The named variable is
+what a catalog installer can pass without putting a key file on disk. `serve` does not read
+`KEYSTONE_SECRETS_KEY`. A key taken from the environment is visible in `docker inspect` of
+the container; the process logs a warning when that path is used.
+
+| Variable | Role |
+|---|---|
+| `SECRETS_KEY_FILE` | Master key file for `serve` |
+| `SECRETS_KEY_ENV` | Name of the variable that holds the master key for `serve` |
+| `SECRETS_BACKEND` | `local-postgres` (default) or `local-sqlite` |
+| `SECRETS_SQLITE_PATH` | SQLite file (`--db`) |
+| `SECRETS_DATABASE_URL` | Postgres URL |
+| `SECRETS_IDENTITY_JWKS_URL` | Gateway JWKS. Set together with the issuer, or leave both unset |
+| `SECRETS_IDENTITY_ISSUER` | Expected `iss`, compared with one trailing slash stripped |
+
+Tokens are issued on the host that holds the database. `tokens issue` writes the token once,
+into a new mode `600` file, and prints only `id=`, the name, and `require_identity`. The
+default is strict: a call that names a person (an `X-Keystone-Identity` header, `on_behalf_of`,
+or `sub` on `resolve` / `use`) needs an ES256 attestation. `--allow-unverified-identity` is
+the explicit exception for a caller that cannot present one; the command warns that the token
+accepts an unverified person. `--name` is the default audience. It must be the gateway registry
+entry name when that service forwards the gateway attestation unchanged, because the attestation
+`aud` is that name. Repeat `--audience` to trust a different `aud`. `--replace` revokes every
+live token of the same name and issues the new one in one transaction. `tokens list` shows
+metadata only. `tokens revoke <id>` returns `0` when it revokes a live token and `1` otherwise.
+These commands do not need the master key.
+
+`GET /healthz` is for a container health check. It needs no token and returns `{"status":"ok"}`
+or `{"status":"unavailable"}`. `GET /v1/health` is the protocol health document: any live `sst_`
+token is enough, and the body includes the key and backend fields.
+
+### Embedding the core
+
+`ProtocolCore` does not import a web framework. Pass the raw request path with percent-encoding
+still in place. An ASGI server decodes `%2F` in `scope["path"]`, which splits a namespace such
+as `stdio-box/atlassian` into extra segments. Read `scope["raw_path"]` (drop a mount prefix such
+as `/api/secrets` first) and let the core unquote each segment.
+
+```python
+from keystone_secrets.server.core import CoreRequest, ProtocolCore
+
+response = await core.handle(
+    CoreRequest(
+        method=request.method,
+        raw_path=raw_path_from_v1,  # scope["raw_path"], not the decoded path
+        query=query_without_question_mark,
+        headers=headers_lowercased,
+        body=body,
+    )
+)
+```
+
+`response.status` is the HTTP status. `response.body` is JSON, or `None` for `204`.
+Field values appear only in a successful `use` body.
 
 ## Versions
 

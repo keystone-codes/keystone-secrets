@@ -10,6 +10,7 @@
 - `keystone_secrets.factory.open_store`.
 - CLI `--backend`, `--db`, `SECRETS_BACKEND`, `SECRETS_SQLITE_PATH`, and `audit purge --days N`.
 - Protocol v1 request bodies for bindings, resolve, public updates, and role replacement. `GET /v1/health` accepts any valid token.
+- Protocol server: `wire`, `ProtocolCore`, `sst_` service tokens, ES256 checks of `X-Keystone-Identity`, a Starlette app, `keystone-secrets serve`, and `tokens issue|list|revoke`. `GET /healthz` answers without a token.
 
 ### Changed
 
