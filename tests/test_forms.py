@@ -470,7 +470,7 @@ async def test_form_page_is_self_contained(tmp_path: Path) -> None:
     assert 'type="password"' in html
     assert 'autocomplete="off"' in html
     assert f'name="{SECRET_FIELD}"' in html
-    assert "readonly" in lowered
+    assert 'value="shown-val" readonly' in html
 
 
 @pytest.mark.asyncio
@@ -962,23 +962,33 @@ async def test_rejects_body_too_large_and_bad_fields(tmp_path: Path) -> None:
         path_prefix="/creds/",
     )
     nonce2, csrf2 = await _form(huge_handler, token)
-    big = b"x" * (16 * 1024 + 1)
+    saves: list[int] = []
+
+    async def track_save(_link, _values) -> Saved:
+        saves.append(1)
+        return Saved()
+
+    prefix = f"csrf={csrf2}&{SECRET_FIELD}="
+    pad = "x" * (16 * 1024 + 1 - len(prefix))
+    assert len(prefix) + len(pad) > 16 * 1024
+    too_big_body = f"{prefix}{pad}".encode()
     too_big = await _submit(
         huge_handler,
         token,
         nonce2,
         csrf2,
-        _noop,
+        track_save,
         headers={
             "host": "box.example",
             "origin": ORIGIN,
             "content-type": "application/x-www-form-urlencoded",
             "cookie": f"__Host-ks_form={nonce2}",
         },
-        body=big,
+        body=too_big_body,
     )
     assert too_big.status == 400
-    dup_body = f"csrf={csrf}&{SECRET_FIELD}=a&{SECRET_FIELD}=b".encode()
+    assert not saves
+    dup_body = f"csrf={csrf}&S=a&S=b".encode()
     duplicate = await _submit(
         handler,
         token,
