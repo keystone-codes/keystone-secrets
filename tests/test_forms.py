@@ -954,9 +954,27 @@ async def test_rejects_body_too_large_and_bad_fields(tmp_path: Path) -> None:
     long_body = ("csrf=" + csrf + "&S=" + "x" * 5).encode()
     too_long = await _submit(handler, token, nonce, csrf, _noop, body=long_body)
     assert too_long.status == 400
+    wide = _spec()
+    # Field limit must exceed the body, or a missing body cap still returns 400.
+    huge_spec = FormSpec(
+        title_ru=wide.title_ru,
+        title_en=wide.title_en,
+        lede_ru=wide.lede_ru,
+        lede_en=wide.lede_en,
+        fields=tuple(
+            FormField(
+                name=field.name,
+                label_ru=field.label_ru,
+                label_en=field.label_en,
+                secret=field.secret,
+                max_length=65536 if field.secret else field.max_length,
+            )
+            for field in wide.fields
+        ),
+    )
     huge_handler = FormHandler(
         links=links,
-        specs={FORM_KEY: _spec()},
+        specs={FORM_KEY: huge_spec},
         csrf_key=form_csrf_key(_key()),
         public_base_url=ORIGIN,
         path_prefix="/creds/",
