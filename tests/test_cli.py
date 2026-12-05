@@ -331,6 +331,96 @@ def test_backend_from_env(tmp_path: Path) -> None:
     _assert_no_secrets(proc, secret, key)
 
 
+def test_backend_and_db_before_put(tmp_path: Path) -> None:
+    secret = "before-put-secret"
+    key = secrets.token_urlsafe(32)
+    value_file = tmp_path / "value.txt"
+    value_file.write_text(secret, encoding="utf-8")
+    value_file.chmod(stat.S_IRUSR | stat.S_IWUSR)
+    real = tmp_path / "real.sqlite3"
+    decoy = tmp_path / "decoy.sqlite3"
+    proc = _run_cli(
+        "--backend",
+        "local-sqlite",
+        "--db",
+        str(real),
+        "put",
+        "keystone",
+        "client",
+        "PRE",
+        "demo",
+        "--value-file",
+        str(value_file),
+        env={
+            "SECRETS_BACKEND": "local-sqlite",
+            "SECRETS_SQLITE_PATH": str(decoy),
+            "KEYSTONE_SECRETS_KEY": key,
+        },
+    )
+    assert proc.returncode == 0
+    assert "version=1" in proc.stdout
+    assert real.is_file()
+    assert not decoy.exists()
+    _assert_no_secrets(proc, secret, key)
+
+
+def test_key_file_before_rekey(tmp_path: Path) -> None:
+    secret = "before-rekey-secret"
+    old_key = secrets.token_urlsafe(32)
+    new_key = secrets.token_urlsafe(32)
+    wrong_key = secrets.token_urlsafe(32)
+    value_file = tmp_path / "value.txt"
+    value_file.write_text(secret, encoding="utf-8")
+    value_file.chmod(stat.S_IRUSR | stat.S_IWUSR)
+    db = tmp_path / "secrets.sqlite3"
+    env_base = {"SECRETS_BACKEND": "local-sqlite", "SECRETS_SQLITE_PATH": str(db)}
+    put = _run_cli(
+        "put",
+        "keystone",
+        "client",
+        "RKB",
+        "demo",
+        "--value-file",
+        str(value_file),
+        env={**env_base, "KEYSTONE_SECRETS_KEY": old_key},
+    )
+    assert put.returncode == 0
+    old_file = tmp_path / "old.key"
+    old_file.write_text(old_key, encoding="utf-8")
+    old_file.chmod(stat.S_IRUSR | stat.S_IWUSR)
+    new_file = tmp_path / "new.key"
+    new_file.write_text(new_key, encoding="utf-8")
+    new_file.chmod(stat.S_IRUSR | stat.S_IWUSR)
+    rekey = _run_cli(
+        "--key-file",
+        str(new_file),
+        "rekey",
+        "--old-key-file",
+        str(old_file),
+        env={**env_base, "KEYSTONE_SECRETS_KEY": wrong_key},
+    )
+    assert rekey.returncode == 0
+    assert "resealed=" in rekey.stdout
+    _assert_no_secrets(rekey, secret, old_key, new_key, wrong_key)
+    assert _stored_key_matches(db, new_key)
+    assert not _stored_key_matches(db, wrong_key)
+
+
+def _stored_key_matches(path: Path, key: str) -> bool:
+    import sqlite3
+
+    from keystone_secrets.crypto import key_check
+
+    conn = sqlite3.connect(path)
+    try:
+        salt_row = conn.execute("SELECT value FROM secret_meta WHERE key = 'store_salt'").fetchone()
+        check_row = conn.execute("SELECT value FROM secret_meta WHERE key = 'key_check'").fetchone()
+    finally:
+        conn.close()
+    assert salt_row is not None and check_row is not None
+    return check_row[0] == key_check(key, bytes.fromhex(salt_row[0]))
+
+
 def test_unknown_backend() -> None:
     key = secrets.token_urlsafe(32)
     proc = _run_cli(

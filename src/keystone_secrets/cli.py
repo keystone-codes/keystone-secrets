@@ -72,7 +72,7 @@ async def _amain() -> int:
         return 2
 
     try:
-        master_key = _master_key(args.key_file)
+        master_key = _master_key(getattr(args, "key_file", None))
     except (_CliError, KeyTooShort) as exc:
         print(str(exc), file=sys.stderr)
         return 2
@@ -219,15 +219,30 @@ async def _cmd_audit_purge(store: object, days: int) -> int:
 
 
 def _common_parser() -> argparse.ArgumentParser:
+    # SUPPRESS so a subparser that did not see the flag keeps a value already
+    # parsed by the parent (flags before the command, or between schema and install).
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--key-file", help="Path to master key file (mode 600, owner you)")
+    common.add_argument(
+        "--key-file",
+        default=argparse.SUPPRESS,
+        help="Path to master key file (mode 600, owner you)",
+    )
     common.add_argument(
         "--backend",
         choices=["local-postgres", "local-sqlite"],
+        default=argparse.SUPPRESS,
         help="Store backend (default: SECRETS_BACKEND or local-postgres)",
     )
-    common.add_argument("--database-url", help="Postgres URL (overrides SECRETS_DATABASE_URL)")
-    common.add_argument("--db", help="SQLite file path (overrides SECRETS_SQLITE_PATH)")
+    common.add_argument(
+        "--database-url",
+        default=argparse.SUPPRESS,
+        help="Postgres URL (overrides SECRETS_DATABASE_URL)",
+    )
+    common.add_argument(
+        "--db",
+        default=argparse.SUPPRESS,
+        help="SQLite file path (overrides SECRETS_SQLITE_PATH)",
+    )
     return common
 
 
@@ -250,15 +265,15 @@ def _master_key(key_file: str | None = None) -> str:
 
 
 def _backend_name(args: argparse.Namespace) -> str:
-    return args.backend or os.environ.get("SECRETS_BACKEND") or "local-postgres"
+    return getattr(args, "backend", None) or os.environ.get("SECRETS_BACKEND") or "local-postgres"
 
 
 def _database_url(args: argparse.Namespace) -> str | None:
-    return args.database_url or os.environ.get("SECRETS_DATABASE_URL")
+    return getattr(args, "database_url", None) or os.environ.get("SECRETS_DATABASE_URL")
 
 
 def _sqlite_path(args: argparse.Namespace) -> str | None:
-    return args.db or os.environ.get("SECRETS_SQLITE_PATH")
+    return getattr(args, "db", None) or os.environ.get("SECRETS_SQLITE_PATH")
 
 
 async def _open_store(args: argparse.Namespace, master_key: str) -> object:
