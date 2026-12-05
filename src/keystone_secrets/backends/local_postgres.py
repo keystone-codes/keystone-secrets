@@ -13,6 +13,7 @@ import asyncpg
 
 from keystone_secrets import audit as audit_mod
 from keystone_secrets._version import __version__
+from keystone_secrets.backends.keeper import LocalKeeper, ValueKeeper
 from keystone_secrets.crypto import (
     INFO_AUDIT_SUB,
     INFO_VALUES,
@@ -20,8 +21,6 @@ from keystone_secrets.crypto import (
     derive,
     key_check,
     key_id,
-    open_,
-    seal,
 )
 from keystone_secrets.protocol import (
     Actor,
@@ -156,6 +155,7 @@ class LocalPostgresStore:
         audit_key: bytes,
         clock: Callable[[], datetime],
         owns_pool: bool,
+        keeper: ValueKeeper,
     ) -> None:
         self._pool = pool
         self._master_key = master_key
@@ -166,6 +166,7 @@ class LocalPostgresStore:
         self._audit_key = audit_key
         self._clock = clock
         self._owns_pool = owns_pool
+        self._keeper = keeper
 
     @classmethod
     async def open(
@@ -175,6 +176,7 @@ class LocalPostgresStore:
         dsn: str | None = None,
         pool: asyncpg.Pool | None = None,
         clock: Callable[[], datetime] | None = None,
+        keeper: ValueKeeper | None = None,
     ) -> LocalPostgresStore:
         check_master_key(master_key)
         if (dsn is None) == (pool is None):
@@ -187,6 +189,7 @@ class LocalPostgresStore:
             if not await _tables_present(conn):
                 raise SchemaMissing("secret store schema is not installed")
             salt, key_state, kid, secrets_key, audit_key = await _ensure_key(conn, master_key)
+        value_keeper = keeper or LocalKeeper(secrets_key=secrets_key, key_id=kid)
         return cls(
             pool,
             master_key=master_key,
@@ -197,9 +200,13 @@ class LocalPostgresStore:
             audit_key=audit_key,
             clock=tick,
             owns_pool=owns_pool,
+            keeper=value_keeper,
         )
 
     async def close(self) -> None:
+        closer = getattr(self._keeper, "close", None)
+        if closer is not None:
+            await closer()
         if self._owns_pool:
             await self._pool.close()
 
@@ -234,7 +241,8 @@ class LocalPostgresStore:
                 version = 1
             else:
                 version = int(row["version"]) + 1
-            nonce, ciphertext = self._seal_row(ref, version, fields)
+            nonce, ciphertext = await self._seal_row(ref, version, fields)
+            row_key = self._keeper.row_key_id()
             now = self._clock()
             detail = {"via": actor.via, "version": version}
             audit_mod.reject_detail(detail, set(fields.keys()), fields)
@@ -260,7 +268,7 @@ class LocalPostgresStore:
                 version,
                 nonce,
                 ciphertext,
-                self._key_id,
+                row_key,
                 public_json,
                 now,
                 actor.service,
@@ -339,7 +347,7 @@ class LocalPostgresStore:
             )
         if row is None:
             return None
-        return _row_to_meta(ref, row, self._key_id)
+        return _row_to_meta(ref, row, self._keeper)
 
     async def list(
         self,
@@ -366,7 +374,7 @@ class LocalPostgresStore:
                 scope_id=row["scope_id"],
                 name=row["name"],
             )
-            result.append(_row_to_meta(ref, row, self._key_id))
+            result.append(_row_to_meta(ref, row, self._keeper))
         return result
 
     async def delete(self, ref: SecretRef, *, actor: Actor) -> None:
@@ -409,6 +417,7 @@ class LocalPostgresStore:
                 field_names=set(),
             )
             audit_mod.log_event(event)
+        await self._keeper.forget(ref)
 
     async def bind(
         self,
@@ -708,7 +717,7 @@ class LocalPostgresStore:
                 )
                 audit_mod.log_event(event)
             raise SecretNotFound(record_key)
-        if row["key_id"] != self._key_id:
+        if not self._keeper.readable(row["key_id"]):
             now = self._clock()
             async with self._pool.acquire() as conn:
                 event = await _insert_audit(
@@ -729,7 +738,7 @@ class LocalPostgresStore:
                 audit_mod.log_event(event)
             raise SecretUnreadable()
         try:
-            values = self._open_row(ref, row)
+            values = await self._open_row(ref, row)
         except SecretUnreadable:
             now = self._clock()
             async with self._pool.acquire() as conn:
@@ -796,31 +805,64 @@ class LocalPostgresStore:
         return [_audit_from_row(row) for row in rows]
 
     async def health(self) -> Health:
-        status = "degraded" if self.key_state == "key_mismatch" else "ok"
+        keeper_health = await self._keeper.health()
+        if keeper_health == "unavailable":
+            status = "unavailable"
+        elif self.key_state == "key_mismatch":
+            status = "degraded"
+        else:
+            status = "ok"
+        backend = "vault" if self._keeper.name == "vault" else "local-postgres"
         async with self._pool.acquire() as conn:
             sv = await conn.fetchval("SELECT value FROM secret_meta WHERE key = 'schema_version'")
         return Health(
             status=status,
             key=self.key_state,
-            backend="local-postgres",
+            backend=backend,
             schema_version=int(sv or SCHEMA_VERSION),
             library_version=__version__,
         )
 
     async def rekey(self, old_key: str) -> RekeyReport:
         check_master_key(old_key)
+        now = self._clock()
+        if not self._keeper.reseals:
+            async with self._pool.acquire() as conn, conn.transaction():
+                already = await conn.fetchval("SELECT count(*) FROM secret_values")
+                await _write_key_check(conn, self._master_key, self._salt)
+                detail = {"resealed": 0, "unreadable": 0, "keeper": self._keeper.name}
+                event = await _insert_audit(
+                    conn,
+                    self._audit_key,
+                    now=now,
+                    event="rekey",
+                    namespace=None,
+                    ref=None,
+                    service="keystone-secrets",
+                    person=None,
+                    person_verified=False,
+                    outcome="ok",
+                    detail=detail,
+                    field_names=set(),
+                )
+                audit_mod.log_event(event)
+            self.key_state = "ok"
+            return RekeyReport(
+                resealed=0,
+                already_current=int(already or 0),
+                unreadable=0,
+            )
         old_secrets = derive(old_key, self._salt, INFO_VALUES)
         resealed = 0
         already = 0
         unreadable = 0
-        now = self._clock()
         async with self._pool.acquire() as conn, conn.transaction():
             rows = await conn.fetch(
                 "SELECT namespace, scope, scope_id, name, version, nonce, ciphertext, key_id "
                 "FROM secret_values"
             )
             for row in rows:
-                if row["key_id"] == self._key_id:
+                if row["key_id"] == self._keeper.row_key_id():
                     already += 1
                     continue
                 ref = SecretRef(
@@ -830,17 +872,17 @@ class LocalPostgresStore:
                     row["name"],
                 )
                 try:
-                    values = self._open_row(ref, row, key=old_secrets)
+                    values = await self._open_row(ref, row, values_key=old_secrets)
                 except SecretUnreadable:
                     unreadable += 1
                     continue
-                nonce, ciphertext = self._seal_row(ref, int(row["version"]), values)
+                nonce, ciphertext = await self._seal_row(ref, int(row["version"]), values)
                 await conn.execute(
                     "UPDATE secret_values SET nonce = $1, ciphertext = $2, key_id = $3 "
                     "WHERE namespace = $4 AND scope = $5 AND scope_id = $6 AND name = $7",
                     nonce,
                     ciphertext,
-                    self._key_id,
+                    self._keeper.row_key_id(),
                     ref.namespace,
                     ref.scope.value,
                     ref.scope_id,
@@ -916,20 +958,18 @@ class LocalPostgresStore:
             )
             audit_mod.log_event(event)
 
-    def _seal_row(
+    async def _seal_row(
         self, ref: SecretRef, version: int, fields: dict[str, str]
     ) -> tuple[bytes, bytes]:
-        return seal(self._secrets_key, ref.key(), version, fields)
+        return await self._keeper.seal(ref, version, fields)
 
-    def _open_row(self, ref: SecretRef, row: Any, *, key: bytes | None = None) -> dict:
-        # rekey passes the previous values key; every other caller uses the current one.
-        material = self._secrets_key if key is None else key
-        return open_(
-            material,
-            ref.key(),
+    async def _open_row(self, ref: SecretRef, row: Any, *, values_key: bytes | None = None) -> dict:
+        return await self._keeper.open(
+            ref,
             int(row["version"]),
             bytes(row["nonce"]),
             bytes(row["ciphertext"]),
+            values_key=values_key,
         )
 
     async def _meta_row(self, ref: SecretRef) -> SecretMeta:
@@ -999,12 +1039,8 @@ async def _write_key_check(conn: asyncpg.Connection, master_key: str, salt: byte
     )
 
 
-def _state_for_row(key_id_row: str, current: str) -> str:
-    return "needs_reentry" if key_id_row != current else "ready"
-
-
-def _row_to_meta(ref: SecretRef, row: asyncpg.Record, current_key_id: str) -> SecretMeta:
-    state = _state_for_row(row["key_id"], current_key_id)
+def _row_to_meta(ref: SecretRef, row: asyncpg.Record, keeper: ValueKeeper) -> SecretMeta:
+    state = "ready" if keeper.readable(row["key_id"]) else "needs_reentry"
     public = row["public"]
     if isinstance(public, str):
         public = json.loads(public)

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from keystone_secrets.protocol import SecretStore
 
-BACKENDS = ("local-postgres", "local-sqlite", "remote-http")
+BACKENDS = ("local-postgres", "local-sqlite", "remote-http", "vault")
 
 
 async def open_store(
@@ -18,6 +18,7 @@ async def open_store(
     sqlite_path: str | None = None,
     url: str | None = None,
     token: str | None = None,
+    vault=None,
 ) -> SecretStore:
     if backend == "local-postgres":
         if not database_url:
@@ -39,4 +40,26 @@ async def open_store(
         from keystone_secrets.backends.remote_http import RemoteHttpStore
 
         return RemoteHttpStore(url, token)
+    if backend == "vault":
+        from keystone_secrets.backends.vault import VaultConfig, VaultKeeper
+
+        if not database_url and not sqlite_path:
+            raise ValueError("SECRETS_DATABASE_URL or SECRETS_SQLITE_PATH is required")
+        config = vault if vault is not None else VaultConfig.from_env()
+        keeper = VaultKeeper(config)
+        if database_url:
+            from keystone_secrets.backends.local_postgres import LocalPostgresStore
+
+            return await LocalPostgresStore.open(
+                master_key=master_key,
+                dsn=database_url,
+                keeper=keeper,
+            )
+        from keystone_secrets.backends.local_sqlite import LocalSqliteStore
+
+        return await LocalSqliteStore.open(
+            master_key=master_key,
+            path=sqlite_path,
+            keeper=keeper,
+        )
     raise ValueError(f"unknown backend: {backend}")

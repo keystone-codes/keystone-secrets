@@ -56,9 +56,27 @@ async def test_sqlite_without_path() -> None:
         await open_store("local-sqlite", master_key=secrets.token_urlsafe(32))
 
 
+async def test_vault_without_database() -> None:
+    from keystone_secrets.backends.vault import VaultConfig
+
+    cfg = VaultConfig("http://127.0.0.1:8200", "role", "/dev/null")
+    with pytest.raises(ValueError, match="SECRETS_DATABASE_URL or SECRETS_SQLITE_PATH"):
+        await open_store("vault", master_key=secrets.token_urlsafe(32), vault=cfg)
+
+
+async def test_vault_without_role_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("VAULT_ROLE_ID", raising=False)
+    monkeypatch.setenv("VAULT_ADDR", "http://127.0.0.1:8200")
+    monkeypatch.setenv("VAULT_SECRET_ID_FILE", "/dev/null")
+    from keystone_secrets.backends.vault import VaultConfig
+
+    with pytest.raises(ValueError, match="VAULT_ROLE_ID"):
+        VaultConfig.from_env()
+
+
 async def test_unknown_backend() -> None:
     with pytest.raises(ValueError):
-        await open_store("vault", master_key=secrets.token_urlsafe(32))
+        await open_store("nope", master_key=secrets.token_urlsafe(32))
 
 
 async def test_remote_http_open() -> None:

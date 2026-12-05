@@ -1,6 +1,19 @@
 # Changelog
 
-## [0.2.0] - Unreleased
+## [0.3.0] - Unreleased
+
+### Added
+
+- `ValueKeeper` / `LocalKeeper` and `VaultKeeper` (HashiCorp Vault KV v2, AppRole): metadata stays in Postgres or SQLite; values can live in Vault.
+- `factory.open_store("vault", …)` and CLI `--backend vault`.
+- Optional dependency `[vault]` (`httpx`) and Docker image sync with `--extra vault`.
+- Conformance hooks `master_key_seals_values` and `rekey_is_noop`.
+
+### Changed
+
+- Library version is 0.3.0 (release after `v0.2.0` is tagged).
+
+## [0.2.0] - 2026-12-05
 
 ### Added
 
@@ -19,7 +32,7 @@
 ### Changed
 
 - `put(public=None)` keeps the current public fields. `public={}` clears them.
-- Library version is 0.2.0. The release tag waits until the server, forms, and HTTP client are in.
+- Library version is 0.2.0. Tag `v0.2.0` is on that release.
 
 ## [0.1.0] - 2026-11-26
 

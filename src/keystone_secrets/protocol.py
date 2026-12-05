@@ -71,7 +71,7 @@ class PermissionDenied(SecretsError):
 
 
 class StoreUnavailable(SecretsError):
-    """Remote store unreachable or returned an unexpected error."""
+    """The store, a remote service, or an external value backend is unreachable."""
 
 
 class SecretUnreadable(SecretsError):

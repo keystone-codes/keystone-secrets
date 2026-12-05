@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import json
 import os
@@ -17,6 +18,7 @@ import anyio
 
 from keystone_secrets import audit as audit_mod
 from keystone_secrets._version import __version__
+from keystone_secrets.backends.keeper import LocalKeeper, ValueKeeper
 from keystone_secrets.crypto import (
     INFO_AUDIT_SUB,
     INFO_VALUES,
@@ -24,8 +26,6 @@ from keystone_secrets.crypto import (
     derive,
     key_check,
     key_id,
-    open_,
-    seal,
 )
 from keystone_secrets.protocol import (
     Actor,
@@ -250,10 +250,15 @@ class LocalSqliteStore:
         secrets_key: bytes,
         audit_key: bytes,
         clock: Callable[[], datetime],
+        keeper: ValueKeeper,
     ) -> None:
         self._conn = conn
         self._path = path
         self._lock = threading.Lock()
+        # Taken on the event loop before a worker touches the connection, so
+        # waiters do not occupy threads while a transaction is open.
+        self._async_lock = asyncio.Lock()
+        self._tx_owner = False
         self._master_key = master_key
         self._salt = salt
         self.key_state = key_state
@@ -261,6 +266,7 @@ class LocalSqliteStore:
         self._secrets_key = secrets_key
         self._audit_key = audit_key
         self._clock = clock
+        self._keeper = keeper
 
     @classmethod
     async def open(
@@ -269,6 +275,7 @@ class LocalSqliteStore:
         master_key: str,
         path: str | Path,
         clock: Callable[[], datetime] | None = None,
+        keeper: ValueKeeper | None = None,
     ) -> LocalSqliteStore:
         check_master_key(master_key)
         db_path = Path(path)
@@ -288,6 +295,7 @@ class LocalSqliteStore:
 
         opened = await anyio.to_thread.run_sync(_open)
         conn, salt, key_state, kid, secrets_key, audit_key = opened
+        value_keeper = keeper or LocalKeeper(secrets_key=secrets_key, key_id=kid)
         return cls(
             conn,
             path=db_path,
@@ -298,10 +306,18 @@ class LocalSqliteStore:
             secrets_key=secrets_key,
             audit_key=audit_key,
             clock=tick,
+            keeper=value_keeper,
         )
 
+    async def _run_sync(self, func: Callable[..., Any], /, *args: Any) -> Any:
+        async with self._async_lock:
+            return await anyio.to_thread.run_sync(func, *args)
+
     async def close(self) -> None:
-        await anyio.to_thread.run_sync(self._close_sync)
+        closer = getattr(self._keeper, "close", None)
+        if closer is not None:
+            await closer()
+        await self._run_sync(self._close_sync)
 
     def _close_sync(self) -> None:
         with self._lock:
@@ -315,94 +331,155 @@ class LocalSqliteStore:
         actor: Actor,
         public: dict | None = None,
     ) -> SecretMeta:
-        return await anyio.to_thread.run_sync(self._put_sync, ref, fields, actor, public)
-
-    def _put_sync(
-        self,
-        ref: SecretRef,
-        fields: dict[str, str],
-        actor: Actor,
-        public: dict | None,
-    ) -> SecretMeta:
         validate_fields(fields, public=public)
         public_json = None if public is None else json.dumps(public)
         record_key = ref.key()
-        repair = False
-        with self._lock:
-            repair = self.key_state == "key_mismatch"
+        repair = self.key_state == "key_mismatch"
 
-            def work() -> None:
-                row = self._conn.execute(
-                    "SELECT version FROM secret_values "
-                    "WHERE namespace = ? AND scope = ? AND scope_id = ? AND name = ?",
-                    (ref.namespace, ref.scope.value, ref.scope_id, ref.name),
-                ).fetchone()
-                version = 1 if row is None else int(row["version"]) + 1
-                nonce, ciphertext = self._seal_row(ref, version, fields)
+        async with self._async_lock:
+            try:
+                version = await anyio.to_thread.run_sync(self._put_begin_tx, ref)
+                nonce, ciphertext = await self._seal_row(ref, version, fields)
+                row_key = self._keeper.row_key_id()
                 now = _iso(self._clock())
                 detail = {"via": actor.via, "version": version}
                 audit_mod.reject_detail(detail, set(fields.keys()), fields)
-                self._conn.execute(
-                    """
-                    INSERT INTO secret_values (
-                        namespace, scope, scope_id, name, version, nonce, ciphertext,
-                        key_id, public, created_at, updated_at, updated_by
-                    ) VALUES (?,?,?,?,?,?,?,?,COALESCE(?, '{}'),?,?,?)
-                    ON CONFLICT (namespace, scope, scope_id, name) DO UPDATE SET
-                        version = excluded.version,
-                        nonce = excluded.nonce,
-                        ciphertext = excluded.ciphertext,
-                        key_id = excluded.key_id,
-                        public = COALESCE(?, secret_values.public),
-                        updated_at = excluded.updated_at,
-                        updated_by = excluded.updated_by
-                    """,
-                    (
-                        ref.namespace,
-                        ref.scope.value,
-                        ref.scope_id,
-                        ref.name,
-                        version,
-                        nonce,
-                        ciphertext,
-                        self._key_id,
-                        public_json,
-                        now,
-                        now,
-                        actor.service,
-                        public_json,
-                    ),
+                pending_event = await anyio.to_thread.run_sync(
+                    self._put_finish_tx,
+                    ref,
+                    record_key,
+                    actor,
+                    version,
+                    nonce,
+                    ciphertext,
+                    row_key,
+                    public_json,
+                    now,
+                    detail,
+                    fields,
+                    repair,
                 )
-                if repair:
-                    _write_key_check(self._conn, self._master_key, self._salt)
-                event = _insert_audit(
-                    self._conn,
-                    self._audit_key,
-                    now=now,
-                    event="put",
-                    namespace=ref.namespace,
-                    ref=record_key,
-                    service=actor.service,
-                    person=actor.person,
-                    person_verified=actor.person_verified,
-                    outcome="ok",
-                    detail=detail,
-                    field_names=set(fields.keys()),
-                    field_values=fields,
-                )
-                self._pending_log = event
+            except BaseException:
+                if self._tx_owner:
+                    with anyio.CancelScope(shield=True):
+                        await anyio.to_thread.run_sync(self._put_abort_tx)
+                raise
+        if repair:
+            self.key_state = "ok"
+        audit_mod.log_event(pending_event)
+        meta = await self.meta(ref)
+        if meta is None:
+            raise SecretNotFound(ref.key())
+        return meta
 
-            self._transact(work)
+    def _put_begin_tx(self, ref: SecretRef) -> int:
+        self._lock.acquire()
+        self._tx_owner = True
+        try:
+            self._conn.execute("BEGIN IMMEDIATE")
+            row = self._conn.execute(
+                "SELECT version FROM secret_values "
+                "WHERE namespace = ? AND scope = ? AND scope_id = ? AND name = ?",
+                (ref.namespace, ref.scope.value, ref.scope_id, ref.name),
+            ).fetchone()
+            return 1 if row is None else int(row["version"]) + 1
+        except Exception:
+            try:
+                self._conn.execute("ROLLBACK")
+            finally:
+                self._tx_owner = False
+                self._lock.release()
+                secure_files(self._path)
+            raise
+
+    def _put_abort_tx(self) -> None:
+        if not self._tx_owner:
+            return
+        try:
+            self._conn.execute("ROLLBACK")
+        finally:
+            self._tx_owner = False
+            self._lock.release()
+            secure_files(self._path)
+
+    def _put_finish_tx(
+        self,
+        ref: SecretRef,
+        record_key: str,
+        actor: Actor,
+        version: int,
+        nonce: bytes,
+        ciphertext: bytes,
+        row_key: str,
+        public_json: str | None,
+        now: str,
+        detail: dict,
+        fields: dict[str, str],
+        repair: bool,
+    ) -> AuditEvent:
+        if not self._tx_owner:
+            raise RuntimeError("sqlite put finished without its transaction")
+        try:
+            self._conn.execute(
+                """
+                INSERT INTO secret_values (
+                    namespace, scope, scope_id, name, version, nonce, ciphertext,
+                    key_id, public, created_at, updated_at, updated_by
+                ) VALUES (?,?,?,?,?,?,?,?,COALESCE(?, '{}'),?,?,?)
+                ON CONFLICT (namespace, scope, scope_id, name) DO UPDATE SET
+                    version = excluded.version,
+                    nonce = excluded.nonce,
+                    ciphertext = excluded.ciphertext,
+                    key_id = excluded.key_id,
+                    public = COALESCE(?, secret_values.public),
+                    updated_at = excluded.updated_at,
+                    updated_by = excluded.updated_by
+                """,
+                (
+                    ref.namespace,
+                    ref.scope.value,
+                    ref.scope_id,
+                    ref.name,
+                    version,
+                    nonce,
+                    ciphertext,
+                    row_key,
+                    public_json,
+                    now,
+                    now,
+                    actor.service,
+                    public_json,
+                ),
+            )
             if repair:
-                self.key_state = "ok"
-            audit_mod.log_event(self._pending_log)
-            meta = self._meta_unlocked(ref)
-            if meta is None:
-                raise SecretNotFound(ref.key())
-            return meta
+                _write_key_check(self._conn, self._master_key, self._salt)
+            event = _insert_audit(
+                self._conn,
+                self._audit_key,
+                now=now,
+                event="put",
+                namespace=ref.namespace,
+                ref=record_key,
+                service=actor.service,
+                person=actor.person,
+                person_verified=actor.person_verified,
+                outcome="ok",
+                detail=detail,
+                field_names=set(fields.keys()),
+                field_values=fields,
+            )
+            self._conn.execute("COMMIT")
+            return event
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+        finally:
+            self._tx_owner = False
+            self._lock.release()
+            secure_files(self._path)
 
     async def update_public(self, ref: SecretRef, public: dict, *, actor: Actor) -> SecretMeta:
-        return await anyio.to_thread.run_sync(self._update_public_sync, ref, public, actor)
+        return await self._run_sync(self._update_public_sync, ref, public, actor)
 
     def _update_public_sync(self, ref: SecretRef, public: dict, actor: Actor) -> SecretMeta:
         validate_public(public)
@@ -459,7 +536,7 @@ class LocalSqliteStore:
             return meta
 
     async def meta(self, ref: SecretRef) -> SecretMeta | None:
-        return await anyio.to_thread.run_sync(self._meta_sync, ref)
+        return await self._run_sync(self._meta_sync, ref)
 
     def _meta_sync(self, ref: SecretRef) -> SecretMeta | None:
         with self._lock:
@@ -473,7 +550,7 @@ class LocalSqliteStore:
         ).fetchone()
         if row is None:
             return None
-        return _row_to_meta(ref, row, self._key_id)
+        return _row_to_meta(ref, row, self._keeper)
 
     async def list(
         self,
@@ -481,7 +558,7 @@ class LocalSqliteStore:
         scope: Scope | None = None,
         scope_id: str | None = None,
     ) -> list[SecretMeta]:
-        return await anyio.to_thread.run_sync(self._list_sync, namespace, scope, scope_id)
+        return await self._run_sync(self._list_sync, namespace, scope, scope_id)
 
     def _list_sync(
         self,
@@ -508,11 +585,12 @@ class LocalSqliteStore:
                     scope_id=row["scope_id"],
                     name=row["name"],
                 )
-                result.append(_row_to_meta(ref, row, self._key_id))
+                result.append(_row_to_meta(ref, row, self._keeper))
             return result
 
     async def delete(self, ref: SecretRef, *, actor: Actor) -> None:
-        await anyio.to_thread.run_sync(self._delete_sync, ref, actor)
+        await self._run_sync(self._delete_sync, ref, actor)
+        await self._keeper.forget(ref)
 
     def _delete_sync(self, ref: SecretRef, actor: Actor) -> None:
         record_key = ref.key()
@@ -562,9 +640,7 @@ class LocalSqliteStore:
         actor: Actor,
         position: int | None = None,
     ) -> Binding:
-        return await anyio.to_thread.run_sync(
-            self._bind_sync, namespace, subject, ref, actor, position
-        )
+        return await self._run_sync(self._bind_sync, namespace, subject, ref, actor, position)
 
     def _bind_sync(
         self,
@@ -651,7 +727,7 @@ class LocalSqliteStore:
         *,
         actor: Actor,
     ) -> list[Binding]:
-        return await anyio.to_thread.run_sync(self._bind_roles_sync, namespace, ordered, actor)
+        return await self._run_sync(self._bind_roles_sync, namespace, ordered, actor)
 
     def _bind_roles_sync(
         self,
@@ -713,7 +789,7 @@ class LocalSqliteStore:
             ]
 
     async def unbind(self, namespace: str, subject: Subject, *, actor: Actor) -> None:
-        await anyio.to_thread.run_sync(self._unbind_sync, namespace, subject, actor)
+        await self._run_sync(self._unbind_sync, namespace, subject, actor)
 
     def _unbind_sync(self, namespace: str, subject: Subject, actor: Actor) -> None:
         normalized = normalize_subject(subject.value)
@@ -761,7 +837,7 @@ class LocalSqliteStore:
             audit_mod.log_event(self._pending_log)
 
     async def bindings(self, namespace: str) -> list[Binding]:
-        return await anyio.to_thread.run_sync(self._bindings_sync, namespace)
+        return await self._run_sync(self._bindings_sync, namespace)
 
     def _bindings_sync(self, namespace: str) -> list[Binding]:
         with self._lock:
@@ -782,7 +858,7 @@ class LocalSqliteStore:
         sub: str,
         roles: Sequence[str],
     ) -> SecretRef | None:
-        return await anyio.to_thread.run_sync(self._resolve_sync, namespace, sub, tuple(roles))
+        return await self._run_sync(self._resolve_sync, namespace, sub, tuple(roles))
 
     def _resolve_sync(self, namespace: str, sub: str, roles: tuple[str, ...]) -> SecretRef | None:
         role_names = {_role_name(role) for role in roles}
@@ -828,23 +904,52 @@ class LocalSqliteStore:
         on_behalf_of: str | None,
         on_behalf_verified: bool = False,
     ) -> dict[str, str]:
-        return await anyio.to_thread.run_sync(
-            self._use_sync,
+        row, error_code = await self._run_sync(
+            self._use_load_row,
             ref,
             purpose,
             caller,
             on_behalf_of,
             on_behalf_verified,
         )
+        if error_code == "permission":
+            raise PermissionDenied()
+        if error_code == "not_found":
+            raise SecretNotFound(ref.key())
+        if error_code == "needs_reentry":
+            raise SecretUnreadable()
+        assert row is not None
+        try:
+            values = await self._open_row(ref, row)
+        except SecretUnreadable:
+            await self._run_sync(
+                self._use_audit_error,
+                ref,
+                caller,
+                on_behalf_of,
+                on_behalf_verified,
+                purpose,
+                "needs_reentry",
+            )
+            raise
+        await self._run_sync(
+            self._use_audit_ok,
+            ref,
+            caller,
+            on_behalf_of,
+            on_behalf_verified,
+            purpose,
+        )
+        return values
 
-    def _use_sync(
+    def _use_load_row(
         self,
         ref: SecretRef,
         purpose: str,
         caller: Caller,
         on_behalf_of: str | None,
         on_behalf_verified: bool,
-    ) -> dict[str, str]:
+    ) -> tuple[Any | None, str | None]:
         verified = _verified_flag(on_behalf_of, on_behalf_verified)
         record_key = ref.key()
         with self._lock:
@@ -870,7 +975,7 @@ class LocalSqliteStore:
 
                 self._transact(denied)
                 audit_mod.log_event(self._pending_log)
-                raise PermissionDenied()
+                return None, "permission"
             validate_purpose(purpose)
             row = self._conn.execute(
                 "SELECT version, nonce, ciphertext, key_id FROM secret_values "
@@ -881,21 +986,39 @@ class LocalSqliteStore:
                 self._audit_use_error(
                     ref, record_key, caller, on_behalf_of, verified, purpose, "not_found"
                 )
-                raise SecretNotFound(record_key)
-            if row["key_id"] != self._key_id:
+                return None, "not_found"
+            if not self._keeper.readable(row["key_id"]):
                 self._audit_use_error(
                     ref, record_key, caller, on_behalf_of, verified, purpose, "needs_reentry"
                 )
-                raise SecretUnreadable()
-            try:
-                values = self._open_row(ref, row)
-            except SecretUnreadable:
-                self._audit_use_error(
-                    ref, record_key, caller, on_behalf_of, verified, purpose, "needs_reentry"
-                )
-                raise
-            now = _iso(self._clock())
-            phash = audit_mod.person_hash(self._audit_key, on_behalf_of)
+                return None, "needs_reentry"
+            return row, None
+
+    def _use_audit_error(
+        self,
+        ref: SecretRef,
+        caller: Caller,
+        on_behalf_of: str | None,
+        on_behalf_verified: bool,
+        purpose: str,
+        code: str,
+    ) -> None:
+        verified = _verified_flag(on_behalf_of, on_behalf_verified)
+        self._audit_use_error(ref, ref.key(), caller, on_behalf_of, verified, purpose, code)
+
+    def _use_audit_ok(
+        self,
+        ref: SecretRef,
+        caller: Caller,
+        on_behalf_of: str | None,
+        on_behalf_verified: bool,
+        purpose: str,
+    ) -> None:
+        verified = _verified_flag(on_behalf_of, on_behalf_verified)
+        record_key = ref.key()
+        now = _iso(self._clock())
+        phash = audit_mod.person_hash(self._audit_key, on_behalf_of)
+        with self._lock:
 
             def ok() -> None:
                 self._pending_log = _insert_audit(
@@ -916,7 +1039,6 @@ class LocalSqliteStore:
 
             self._transact(ok)
             audit_mod.log_event(self._pending_log)
-            return {k: str(v) for k, v in values.items()}
 
     def _audit_use_error(
         self,
@@ -951,7 +1073,7 @@ class LocalSqliteStore:
         audit_mod.log_event(self._pending_log)
 
     async def audit(self, filter: AuditFilter) -> list[AuditEvent]:
-        return await anyio.to_thread.run_sync(self._audit_sync, filter)
+        return await self._run_sync(self._audit_sync, filter)
 
     def _audit_sync(self, filter: AuditFilter) -> list[AuditEvent]:
         clauses: list[str] = []
@@ -978,71 +1100,129 @@ class LocalSqliteStore:
         return [_audit_from_row(row) for row in rows]
 
     async def health(self) -> Health:
-        return await anyio.to_thread.run_sync(self._health_sync)
+        keeper_health = await self._keeper.health()
+        sync_health = await self._run_sync(self._health_without_keeper)
+        if keeper_health == "unavailable":
+            status = "unavailable"
+        elif self.key_state == "key_mismatch":
+            status = "degraded"
+        else:
+            status = "ok"
+        backend = "vault" if self._keeper.name == "vault" else "local-sqlite"
+        return Health(
+            status=status,
+            key=self.key_state,
+            backend=backend,
+            schema_version=sync_health,
+            library_version=__version__,
+        )
 
-    def _health_sync(self) -> Health:
+    def _health_without_keeper(self) -> int:
         with self._lock:
             row = self._conn.execute(
                 "SELECT value FROM secret_meta WHERE key = 'schema_version'"
             ).fetchone()
-            version = int(row["value"]) if row is not None else SCHEMA_VERSION
-            status = "degraded" if self.key_state == "key_mismatch" else "ok"
-            return Health(
-                status=status,
-                key=self.key_state,
-                backend="local-sqlite",
-                schema_version=version,
-                library_version=__version__,
-            )
+            return int(row["value"]) if row is not None else SCHEMA_VERSION
 
     async def rekey(self, old_key: str) -> RekeyReport:
-        return await anyio.to_thread.run_sync(self._rekey_sync, old_key)
+        if not self._keeper.reseals:
+            return await self._rekey_no_reseal(old_key)
+        return await self._rekey_reseal(old_key)
 
-    def _rekey_sync(self, old_key: str) -> RekeyReport:
+    async def _rekey_no_reseal(self, old_key: str) -> RekeyReport:
+        check_master_key(old_key)
+
+        def work() -> RekeyReport:
+            with self._lock:
+                now = _iso(self._clock())
+                already = self._conn.execute("SELECT count(*) FROM secret_values").fetchone()[0]
+
+                def txn() -> None:
+                    _write_key_check(self._conn, self._master_key, self._salt)
+                    detail = {"resealed": 0, "unreadable": 0, "keeper": self._keeper.name}
+                    self._pending_log = _insert_audit(
+                        self._conn,
+                        self._audit_key,
+                        now=now,
+                        event="rekey",
+                        namespace=None,
+                        ref=None,
+                        service="keystone-secrets",
+                        person=None,
+                        person_verified=False,
+                        outcome="ok",
+                        detail=detail,
+                        field_names=set(),
+                    )
+
+                self._transact(txn)
+                audit_mod.log_event(self._pending_log)
+                self.key_state = "ok"
+                return RekeyReport(resealed=0, already_current=int(already), unreadable=0)
+
+        return await self._run_sync(work)
+
+    async def _rekey_reseal(self, old_key: str) -> RekeyReport:
         check_master_key(old_key)
         old_secrets = derive(old_key, self._salt, INFO_VALUES)
+        rows = await self._run_sync(self._fetch_all_value_rows)
         resealed = 0
         already = 0
         unreadable = 0
+        updates: list[tuple[bytes, bytes, SecretRef, int]] = []
+        for row in rows:
+            if row["key_id"] == self._keeper.row_key_id():
+                already += 1
+                continue
+            ref = SecretRef(
+                row["namespace"],
+                Scope(row["scope"]),
+                row["scope_id"],
+                row["name"],
+            )
+            try:
+                values = await self._open_row(ref, row, values_key=old_secrets)
+            except SecretUnreadable:
+                unreadable += 1
+                continue
+            nonce, ciphertext = await self._seal_row(ref, int(row["version"]), values)
+            updates.append((nonce, ciphertext, ref, int(row["version"])))
+            resealed += 1
+        return await self._run_sync(self._finish_rekey_sync, resealed, already, unreadable, updates)
+
+    def _fetch_all_value_rows(self) -> list[sqlite3.Row]:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT namespace, scope, scope_id, name, version, nonce, ciphertext, key_id "
+                "FROM secret_values"
+            ).fetchall()
+
+    def _finish_rekey_sync(
+        self,
+        resealed: int,
+        already: int,
+        unreadable: int,
+        updates: list[tuple[bytes, bytes, SecretRef, int]],
+    ) -> RekeyReport:
         with self._lock:
             now = _iso(self._clock())
 
             def work() -> None:
-                nonlocal resealed, already, unreadable
-                rows = self._conn.execute(
-                    "SELECT namespace, scope, scope_id, name, version, nonce, ciphertext, key_id "
-                    "FROM secret_values"
-                ).fetchall()
-                for row in rows:
-                    if row["key_id"] == self._key_id:
-                        already += 1
-                        continue
-                    ref = SecretRef(
-                        row["namespace"],
-                        Scope(row["scope"]),
-                        row["scope_id"],
-                        row["name"],
-                    )
-                    try:
-                        values = self._open_row(ref, row, key=old_secrets)
-                    except SecretUnreadable:
-                        unreadable += 1
-                        continue
-                    nonce, ciphertext = self._seal_row(ref, int(row["version"]), values)
+                row_key = self._keeper.row_key_id()
+                for nonce, ciphertext, ref, _version in updates:
                     self._conn.execute(
                         "UPDATE secret_values SET nonce = ?, ciphertext = ?, key_id = ? "
                         "WHERE namespace = ? AND scope = ? AND scope_id = ? AND name = ?",
                         (
                             nonce,
                             ciphertext,
-                            self._key_id,
+                            row_key,
                             ref.namespace,
                             ref.scope.value,
                             ref.scope_id,
                             ref.name,
                         ),
                     )
-                    resealed += 1
                 _write_key_check(self._conn, self._master_key, self._salt)
                 detail = {"resealed": resealed, "unreadable": unreadable}
                 self._pending_log = _insert_audit(
@@ -1066,7 +1246,7 @@ class LocalSqliteStore:
         return RekeyReport(resealed=resealed, already_current=already, unreadable=unreadable)
 
     async def purge_audit(self, older_than: datetime) -> int:
-        return await anyio.to_thread.run_sync(self._purge_sync, older_than)
+        return await self._run_sync(self._purge_sync, older_than)
 
     def _purge_sync(self, older_than: datetime) -> int:
         cutoff = _iso(older_than)
@@ -1097,7 +1277,7 @@ class LocalSqliteStore:
         person: str | None = None,
         person_verified: bool = False,
     ) -> None:
-        await anyio.to_thread.run_sync(
+        await self._run_sync(
             self._record_denied_sync,
             namespace,
             ref,
@@ -1141,20 +1321,20 @@ class LocalSqliteStore:
             self._transact(work)
             audit_mod.log_event(self._pending_log)
 
-    def _seal_row(
+    async def _seal_row(
         self, ref: SecretRef, version: int, fields: dict[str, str]
     ) -> tuple[bytes, bytes]:
-        return seal(self._secrets_key, ref.key(), version, fields)
+        return await self._keeper.seal(ref, version, fields)
 
-    def _open_row(self, ref: SecretRef, row: Any, *, key: bytes | None = None) -> dict:
-        # rekey passes the previous values key; every other caller uses the current one.
-        material = self._secrets_key if key is None else key
-        return open_(
-            material,
-            ref.key(),
+    async def _open_row(
+        self, ref: SecretRef, row: Any, *, values_key: bytes | None = None
+    ) -> dict[str, str]:
+        return await self._keeper.open(
+            ref,
             int(row["version"]),
             bytes(row["nonce"]),
             bytes(row["ciphertext"]),
+            values_key=values_key,
         )
 
     def _transact(self, fn: Callable[[], Any]) -> Any:
@@ -1226,14 +1406,14 @@ def _write_key_check(conn: sqlite3.Connection, master_key: str, salt: bytes) -> 
     )
 
 
-def _row_to_meta(ref: SecretRef, row: sqlite3.Row, current_key_id: str) -> SecretMeta:
+def _row_to_meta(ref: SecretRef, row: sqlite3.Row, keeper: ValueKeeper) -> SecretMeta:
     public = row["public"]
     if isinstance(public, str):
         public = json.loads(public)
     return SecretMeta(
         ref=ref,
         version=int(row["version"]),
-        state="needs_reentry" if row["key_id"] != current_key_id else "ready",
+        state="ready" if keeper.readable(row["key_id"]) else "needs_reentry",
         public=public,
         created_at=_parse_iso(row["created_at"]),
         updated_at=_parse_iso(row["updated_at"]),

@@ -139,9 +139,9 @@ async def _amain(args: argparse.Namespace) -> int:
 
 async def _cmd_schema_install(args: argparse.Namespace) -> int:
     backend = _backend_name(args)
-    if backend == "local-sqlite":
+    if backend == "local-sqlite" or (backend == "vault" and not _metadata_uses_postgres(args)):
         return _install_sqlite(args)
-    if backend != "local-postgres":
+    if backend not in ("local-postgres", "vault"):
         print(f"unknown backend: {backend}", file=sys.stderr)
         return 2
     dsn = _database_url(args)
@@ -190,6 +190,9 @@ def _install_sqlite(args: argparse.Namespace) -> int:
 
 async def _cmd_rekey(store: object, old_key_path: str) -> int:
     try:
+        health = await store.health()  # type: ignore[attr-defined]
+        if health.backend == "vault":
+            print("nothing to do: values are kept in Vault", file=sys.stderr)
         old_key = _read_private_file(old_key_path).strip("\n")
         report = await store.rekey(old_key)  # type: ignore[attr-defined]
     except (_CliError, KeyTooShort, SecretsError) as exc:
@@ -273,7 +276,7 @@ def _common_parser() -> argparse.ArgumentParser:
     )
     common.add_argument(
         "--backend",
-        choices=["local-postgres", "local-sqlite"],
+        choices=["local-postgres", "local-sqlite", "vault"],
         default=argparse.SUPPRESS,
         help="Store backend (default: SECRETS_BACKEND or local-postgres)",
     )
@@ -318,6 +321,18 @@ def _database_url(args: argparse.Namespace) -> str | None:
 
 def _sqlite_path(args: argparse.Namespace) -> str | None:
     return getattr(args, "db", None) or os.environ.get("SECRETS_SQLITE_PATH")
+
+
+def _metadata_uses_postgres(args: argparse.Namespace) -> bool:
+    """Same rule as factory.open_store for the metadata database."""
+    backend = _backend_name(args)
+    if backend == "local-sqlite":
+        return False
+    if backend == "local-postgres":
+        return True
+    if backend == "vault":
+        return bool(_database_url(args))
+    return True
 
 
 async def _open_store(args: argparse.Namespace, master_key: str) -> object:
@@ -387,15 +402,14 @@ async def _serve_lifespan(receive, send, state, *, args, master_key, identity) -
             tokens = None
             try:
                 store = await _open_store(args, master_key)
-                backend = _backend_name(args)
-                if backend == "local-sqlite":
+                if _metadata_uses_postgres(args):
+                    tokens = PostgresTokenRegistry(store.pool)  # type: ignore[attr-defined]
+                    await tokens.authenticate("sst_000000000000_startup-check")
+                else:
                     path = _sqlite_path(args)
                     if not path:
                         raise _CliError("SECRETS_SQLITE_PATH is required")
                     tokens = SqliteTokenRegistry.open(path)
-                else:
-                    tokens = PostgresTokenRegistry(store.pool)  # type: ignore[attr-defined]
-                    await tokens.authenticate("sst_000000000000_startup-check")
                 state["app"] = create_app(
                     ProtocolCore(store, tokens, identity=identity)  # type: ignore[arg-type]
                 )
@@ -544,7 +558,7 @@ async def _open_tokens(args: argparse.Namespace):
     from keystone_secrets.server.tokens import PostgresTokenRegistry, SqliteTokenRegistry
 
     backend = _backend_name(args)
-    if backend == "local-sqlite":
+    if backend == "local-sqlite" or (backend == "vault" and not _metadata_uses_postgres(args)):
         path = _sqlite_path(args)
         if not path:
             raise _CliError("SECRETS_SQLITE_PATH is required")
@@ -554,7 +568,7 @@ async def _open_tokens(args: argparse.Namespace):
             registry.close()
 
         return registry, _close
-    if backend != "local-postgres":
+    if backend not in ("local-postgres", "vault"):
         raise _CliError(f"unknown backend: {backend}")
     dsn = _database_url(args)
     if not dsn:

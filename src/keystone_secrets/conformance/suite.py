@@ -59,6 +59,14 @@ class SecretStoreConformance:
         return False
 
     @pytest.fixture
+    def rekey_is_noop(self) -> bool:
+        return False
+
+    @pytest.fixture
+    def master_key_seals_values(self) -> bool:
+        return True
+
+    @pytest.fixture
     def purge_supported(self) -> bool:
         return False
 
@@ -274,6 +282,7 @@ class SecretStoreConformance:
         actor: Actor,
         make_store,
         use_caller: Caller,
+        master_key_seals_values: bool,
     ) -> None:
         ref = SecretRef("keystone", Scope.CLIENT, "KM", "s")
         await store.put(ref, {"v": "1"}, actor=actor)
@@ -281,14 +290,46 @@ class SecretStoreConformance:
         other = await make_store(other_key)
         health = await other.health()
         assert health.key == "key_mismatch"
-        meta = await other.meta(ref)
-        assert meta is not None
-        assert meta.state == "needs_reentry"
-        with pytest.raises(SecretUnreadable):
-            await other.use(ref, purpose="p", caller=use_caller, on_behalf_of=None)
+        if master_key_seals_values:
+            meta = await other.meta(ref)
+            assert meta is not None
+            assert meta.state == "needs_reentry"
+            with pytest.raises(SecretUnreadable):
+                await other.use(ref, purpose="p", caller=use_caller, on_behalf_of=None)
+        else:
+            meta = await other.meta(ref)
+            assert meta is not None
+            assert meta.state == "ready"
+            got = await other.use(ref, purpose="p", caller=use_caller, on_behalf_of=None)
+            assert got["v"] == "1"
         await other.put(ref, {"v": "2"}, actor=actor)
         health2 = await other.health()
         assert health2.key == "ok"
+
+    async def test_rekey_without_resealing(
+        self,
+        make_store,
+        actor: Actor,
+        use_caller: Caller,
+        rekey_supported: bool,
+        rekey_is_noop: bool,
+    ) -> None:
+        if rekey_supported or not rekey_is_noop:
+            pytest.skip("rekey noop not configured")
+        key = secrets.token_urlsafe(32)
+        new_key = secrets.token_urlsafe(32)
+        store = await make_store(key)
+        ref = SecretRef("keystone", Scope.CLIENT, "RN", "s")
+        await store.put(ref, {"v": "1"}, actor=actor)
+        await store.close()
+        other = await make_store(new_key)
+        report = await other.rekey(key)
+        assert report.resealed == 0
+        assert report.unreadable == 0
+        got = await other.use(ref, purpose="check", caller=use_caller, on_behalf_of=None)
+        assert got["v"] == "1"
+        events = await other.audit(AuditFilter(event="rekey"))
+        assert events
 
     async def test_rekey_with_old_key(
         self,
