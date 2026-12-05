@@ -260,6 +260,46 @@ async def test_sqlite_put_cancel_during_keeper_does_not_deadlock(tmp_path: Path)
 
 
 @pytest.mark.asyncio
+async def test_sqlite_readers_wait_outside_stalled_put(tmp_path: Path) -> None:
+    stall = asyncio.Event()
+
+    class _StallTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/auth/approle/login"):
+                return httpx.Response(
+                    200, json={"auth": {"client_token": "t", "lease_duration": 120}}
+                )
+            await stall.wait()
+            return httpx.Response(200, json={})
+
+    sid = tmp_path / "sid"
+    sid.write_text("sid", encoding="utf-8")
+    sid.chmod(0o600)
+    cfg = VaultConfig("http://vault", "role", str(sid))
+    db = tmp_path / "wait.sqlite3"
+    key = secrets.token_urlsafe(32)
+    keeper = VaultKeeper(cfg, transport=_StallTransport())
+    store = await LocalSqliteStore.open(master_key=key, path=db, keeper=keeper)
+    ref = SecretRef("keystone", Scope.CLIENT, "CN", "s")
+    actor = Actor(service="t", via="test")
+    task = asyncio.create_task(store.put(ref, {"v": "1"}, actor=actor))
+    await asyncio.sleep(0.05)
+    readers = [asyncio.create_task(store.meta(ref)) for _ in range(40)]
+    await asyncio.sleep(0.05)
+    assert task.done() is False
+    assert all(not reader.done() for reader in readers)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    done, pending = await asyncio.wait(readers, timeout=2.0)
+    assert pending == set()
+    for reader in done:
+        assert reader.result() is None
+    stall.set()
+    await store.close()
+
+
+@pytest.mark.asyncio
 async def test_write_not_retried_read_retried_once(tmp_path: Path) -> None:
     sid = tmp_path / "sid"
     sid.write_text("sid", encoding="utf-8")

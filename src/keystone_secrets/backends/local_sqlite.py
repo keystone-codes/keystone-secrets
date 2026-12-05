@@ -254,7 +254,10 @@ class LocalSqliteStore:
         self._conn = conn
         self._path = path
         self._lock = threading.Lock()
-        self._put_async_lock = asyncio.Lock()
+        # Taken on the event loop before a worker touches the connection, so
+        # waiters do not occupy threads while a transaction is open.
+        self._async_lock = asyncio.Lock()
+        self._tx_owner = False
         self._master_key = master_key
         self._salt = salt
         self.key_state = key_state
@@ -305,11 +308,15 @@ class LocalSqliteStore:
             keeper=value_keeper,
         )
 
+    async def _run_sync(self, func: Callable[..., Any], /, *args: Any) -> Any:
+        async with self._async_lock:
+            return await anyio.to_thread.run_sync(func, *args)
+
     async def close(self) -> None:
         closer = getattr(self._keeper, "close", None)
         if closer is not None:
             await closer()
-        await anyio.to_thread.run_sync(self._close_sync)
+        await self._run_sync(self._close_sync)
 
     def _close_sync(self) -> None:
         with self._lock:
@@ -328,9 +335,9 @@ class LocalSqliteStore:
         record_key = ref.key()
         repair = self.key_state == "key_mismatch"
 
-        async with self._put_async_lock:
-            version = await anyio.to_thread.run_sync(self._put_begin_tx, ref)
+        async with self._async_lock:
             try:
+                version = await anyio.to_thread.run_sync(self._put_begin_tx, ref)
                 nonce, ciphertext = await self._seal_row(ref, version, fields)
                 row_key = self._keeper.row_key_id()
                 now = _iso(self._clock())
@@ -352,7 +359,9 @@ class LocalSqliteStore:
                     repair,
                 )
             except BaseException:
-                await anyio.to_thread.run_sync(self._put_abort_tx)
+                if self._tx_owner:
+                    with anyio.CancelScope(shield=True):
+                        await anyio.to_thread.run_sync(self._put_abort_tx)
                 raise
         if repair:
             self.key_state = "ok"
@@ -364,6 +373,7 @@ class LocalSqliteStore:
 
     def _put_begin_tx(self, ref: SecretRef) -> int:
         self._lock.acquire()
+        self._tx_owner = True
         try:
             self._conn.execute("BEGIN IMMEDIATE")
             row = self._conn.execute(
@@ -373,17 +383,21 @@ class LocalSqliteStore:
             ).fetchone()
             return 1 if row is None else int(row["version"]) + 1
         except Exception:
-            self._conn.execute("ROLLBACK")
-            self._lock.release()
-            secure_files(self._path)
+            try:
+                self._conn.execute("ROLLBACK")
+            finally:
+                self._tx_owner = False
+                self._lock.release()
+                secure_files(self._path)
             raise
 
     def _put_abort_tx(self) -> None:
-        if not self._lock.locked():
+        if not self._tx_owner:
             return
         try:
             self._conn.execute("ROLLBACK")
         finally:
+            self._tx_owner = False
             self._lock.release()
             secure_files(self._path)
 
@@ -402,7 +416,8 @@ class LocalSqliteStore:
         fields: dict[str, str],
         repair: bool,
     ) -> AuditEvent:
-        assert self._lock.locked()
+        if not self._tx_owner:
+            raise RuntimeError("sqlite put finished without its transaction")
         try:
             self._conn.execute(
                 """
@@ -458,11 +473,12 @@ class LocalSqliteStore:
             self._conn.execute("ROLLBACK")
             raise
         finally:
+            self._tx_owner = False
             self._lock.release()
             secure_files(self._path)
 
     async def update_public(self, ref: SecretRef, public: dict, *, actor: Actor) -> SecretMeta:
-        return await anyio.to_thread.run_sync(self._update_public_sync, ref, public, actor)
+        return await self._run_sync(self._update_public_sync, ref, public, actor)
 
     def _update_public_sync(self, ref: SecretRef, public: dict, actor: Actor) -> SecretMeta:
         validate_public(public)
@@ -519,7 +535,7 @@ class LocalSqliteStore:
             return meta
 
     async def meta(self, ref: SecretRef) -> SecretMeta | None:
-        return await anyio.to_thread.run_sync(self._meta_sync, ref)
+        return await self._run_sync(self._meta_sync, ref)
 
     def _meta_sync(self, ref: SecretRef) -> SecretMeta | None:
         with self._lock:
@@ -541,7 +557,7 @@ class LocalSqliteStore:
         scope: Scope | None = None,
         scope_id: str | None = None,
     ) -> list[SecretMeta]:
-        return await anyio.to_thread.run_sync(self._list_sync, namespace, scope, scope_id)
+        return await self._run_sync(self._list_sync, namespace, scope, scope_id)
 
     def _list_sync(
         self,
@@ -572,7 +588,7 @@ class LocalSqliteStore:
             return result
 
     async def delete(self, ref: SecretRef, *, actor: Actor) -> None:
-        await anyio.to_thread.run_sync(self._delete_sync, ref, actor)
+        await self._run_sync(self._delete_sync, ref, actor)
         await self._keeper.forget(ref)
 
     def _delete_sync(self, ref: SecretRef, actor: Actor) -> None:
@@ -623,9 +639,7 @@ class LocalSqliteStore:
         actor: Actor,
         position: int | None = None,
     ) -> Binding:
-        return await anyio.to_thread.run_sync(
-            self._bind_sync, namespace, subject, ref, actor, position
-        )
+        return await self._run_sync(self._bind_sync, namespace, subject, ref, actor, position)
 
     def _bind_sync(
         self,
@@ -712,7 +726,7 @@ class LocalSqliteStore:
         *,
         actor: Actor,
     ) -> list[Binding]:
-        return await anyio.to_thread.run_sync(self._bind_roles_sync, namespace, ordered, actor)
+        return await self._run_sync(self._bind_roles_sync, namespace, ordered, actor)
 
     def _bind_roles_sync(
         self,
@@ -774,7 +788,7 @@ class LocalSqliteStore:
             ]
 
     async def unbind(self, namespace: str, subject: Subject, *, actor: Actor) -> None:
-        await anyio.to_thread.run_sync(self._unbind_sync, namespace, subject, actor)
+        await self._run_sync(self._unbind_sync, namespace, subject, actor)
 
     def _unbind_sync(self, namespace: str, subject: Subject, actor: Actor) -> None:
         normalized = normalize_subject(subject.value)
@@ -822,7 +836,7 @@ class LocalSqliteStore:
             audit_mod.log_event(self._pending_log)
 
     async def bindings(self, namespace: str) -> list[Binding]:
-        return await anyio.to_thread.run_sync(self._bindings_sync, namespace)
+        return await self._run_sync(self._bindings_sync, namespace)
 
     def _bindings_sync(self, namespace: str) -> list[Binding]:
         with self._lock:
@@ -843,7 +857,7 @@ class LocalSqliteStore:
         sub: str,
         roles: Sequence[str],
     ) -> SecretRef | None:
-        return await anyio.to_thread.run_sync(self._resolve_sync, namespace, sub, tuple(roles))
+        return await self._run_sync(self._resolve_sync, namespace, sub, tuple(roles))
 
     def _resolve_sync(self, namespace: str, sub: str, roles: tuple[str, ...]) -> SecretRef | None:
         role_names = {_role_name(role) for role in roles}
@@ -889,7 +903,7 @@ class LocalSqliteStore:
         on_behalf_of: str | None,
         on_behalf_verified: bool = False,
     ) -> dict[str, str]:
-        row, error_code = await anyio.to_thread.run_sync(
+        row, error_code = await self._run_sync(
             self._use_load_row,
             ref,
             purpose,
@@ -907,7 +921,7 @@ class LocalSqliteStore:
         try:
             values = await self._open_row(ref, row)
         except SecretUnreadable:
-            await anyio.to_thread.run_sync(
+            await self._run_sync(
                 self._use_audit_error,
                 ref,
                 caller,
@@ -917,7 +931,7 @@ class LocalSqliteStore:
                 "needs_reentry",
             )
             raise
-        await anyio.to_thread.run_sync(
+        await self._run_sync(
             self._use_audit_ok,
             ref,
             caller,
@@ -1058,7 +1072,7 @@ class LocalSqliteStore:
         audit_mod.log_event(self._pending_log)
 
     async def audit(self, filter: AuditFilter) -> list[AuditEvent]:
-        return await anyio.to_thread.run_sync(self._audit_sync, filter)
+        return await self._run_sync(self._audit_sync, filter)
 
     def _audit_sync(self, filter: AuditFilter) -> list[AuditEvent]:
         clauses: list[str] = []
@@ -1086,7 +1100,7 @@ class LocalSqliteStore:
 
     async def health(self) -> Health:
         keeper_health = await self._keeper.health()
-        sync_health = await anyio.to_thread.run_sync(self._health_without_keeper)
+        sync_health = await self._run_sync(self._health_without_keeper)
         if keeper_health == "unavailable":
             status = "unavailable"
         elif self.key_state == "key_mismatch":
@@ -1144,12 +1158,12 @@ class LocalSqliteStore:
                 self.key_state = "ok"
                 return RekeyReport(resealed=0, already_current=int(already), unreadable=0)
 
-        return await anyio.to_thread.run_sync(work)
+        return await self._run_sync(work)
 
     async def _rekey_reseal(self, old_key: str) -> RekeyReport:
         check_master_key(old_key)
         old_secrets = derive(old_key, self._salt, INFO_VALUES)
-        rows = await anyio.to_thread.run_sync(self._fetch_all_value_rows)
+        rows = await self._run_sync(self._fetch_all_value_rows)
         resealed = 0
         already = 0
         unreadable = 0
@@ -1172,9 +1186,7 @@ class LocalSqliteStore:
             nonce, ciphertext = await self._seal_row(ref, int(row["version"]), values)
             updates.append((nonce, ciphertext, ref, int(row["version"])))
             resealed += 1
-        return await anyio.to_thread.run_sync(
-            self._finish_rekey_sync, resealed, already, unreadable, updates
-        )
+        return await self._run_sync(self._finish_rekey_sync, resealed, already, unreadable, updates)
 
     def _fetch_all_value_rows(self) -> list[sqlite3.Row]:
         with self._lock:
@@ -1232,7 +1244,7 @@ class LocalSqliteStore:
         return RekeyReport(resealed=resealed, already_current=already, unreadable=unreadable)
 
     async def purge_audit(self, older_than: datetime) -> int:
-        return await anyio.to_thread.run_sync(self._purge_sync, older_than)
+        return await self._run_sync(self._purge_sync, older_than)
 
     def _purge_sync(self, older_than: datetime) -> int:
         cutoff = _iso(older_than)
@@ -1263,7 +1275,7 @@ class LocalSqliteStore:
         person: str | None = None,
         person_verified: bool = False,
     ) -> None:
-        await anyio.to_thread.run_sync(
+        await self._run_sync(
             self._record_denied_sync,
             namespace,
             ref,
