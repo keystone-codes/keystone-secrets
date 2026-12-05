@@ -60,6 +60,62 @@ store = await LocalSqliteStore.open(
 )
 ```
 
+## One-time forms
+
+Secrets can be entered on a one-time web page instead of chat. The logic lives in
+`keystone_secrets.forms` (no web framework dependency): the hosting service maps HTTP to
+`FormRequest` / `FormResponse`.
+
+- **Links** — only `sha256(token)` is stored; default TTL 15 minutes; the fifth failed
+  submission extinguishes the link; a new link for the same `target` extinguishes older live ones.
+- **`issued_for`** — when set, only that viewer id may open the link; anyone else gets the
+  same `404` as a dead link.
+- **`context`** — open JSON for the service (shown fields, bindings); must not contain secret
+  field names (validated with `reject_detail`).
+- **Table** — `secret_form_links` lives in the **service** database (not in the secret store
+  schema). Install with `FORM_LINKS_SQLITE` / `FORM_LINKS_POSTGRES` or `install_form_links_schema`
+  (Postgres). SQLite: `SqliteFormLinks.open(path)` creates the table and sets the file to `0600`.
+- **CSRF** — `form_csrf_key(KEYSTONE_SECRETS_KEY)` or `form_csrf_key(None)` for a random
+  32-byte key per process when no master key exists (restart between GET and POST invalidates CSRF).
+
+```python
+from starlette.requests import Request
+from starlette.responses import HTMLResponse
+
+from keystone_secrets.forms import FormHandler, FormRequest, SqliteFormLinks, form_csrf_key
+
+MAX = 16 * 1024
+
+
+async def read_body(request: Request) -> bytes:
+    buf = bytearray()
+    async for chunk in request.stream():
+        room = (MAX + 1) - len(buf)
+        if room <= 0:
+            break
+        if len(chunk) <= room:
+            buf.extend(chunk)
+        else:
+            buf.extend(chunk[:room])
+            break
+    return bytes(buf)
+
+
+# links = await SqliteFormLinks.open("service.sqlite3")
+# handler = FormHandler(links=links, specs=SPECS, csrf_key=form_csrf_key(key), ...)
+
+
+async def form_route(request: Request, token: str):
+    body = await read_body(request)
+    headers = {k.decode().lower(): v.decode() for k, v in request.headers.raw}
+    cookies = {k: v for k, v in request.cookies.items()}
+    form_req = FormRequest(request.method, headers, cookies, body)
+    form_resp = await handler.handle(token, form_req, viewer=None, shown={}, save=my_save)
+    return HTMLResponse(
+        form_resp.html, status_code=form_resp.status, headers=dict(form_resp.headers)
+    )
+```
+
 ## Operations that are not part of the protocol
 
 `rekey`, `purge_audit`, and `record_denied` run on the host that holds the database. They are
