@@ -108,6 +108,7 @@ components:
         key: { type: string, enum: [ok, key_mismatch] }
         backend: { type: string }
         schema_version: { type: integer }
+        library_version: { type: string }
     PutRequest:
       type: object
       required: [fields]

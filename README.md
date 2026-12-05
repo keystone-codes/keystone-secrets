@@ -44,6 +44,44 @@ fields = await store.use(ref, purpose="webhook", caller=caller, on_behalf_of=Non
 await store.close()
 ```
 
+## remote-http
+
+For a service without its own secret file (for example `stdio-box` with shared storage),
+`RemoteHttpStore` speaks protocol v1 to a running secrets service. The service URL has **no**
+`/v1` suffix; Keystone mounts the core under `/api/secrets`.
+
+```python
+from keystone_secrets.backends.remote_http import RemoteHttpStore
+
+store = RemoteHttpStore(
+    os.environ["SECRETS_URL"],
+    os.environ["SECRETS_TOKEN"],
+)
+meta = await store.put(ref, {"token": "…"}, actor=Actor(service="my-svc"))
+fields = await store.use(
+    ref,
+    purpose="sync",
+    caller=caller,
+    on_behalf_of="ann@example.com",
+    identity=gateway_attestation,
+)
+await store.close()
+```
+
+Pass `identity=` on each call when the gateway forwards an ES256 attestation; it is sent as
+`X-Keystone-Identity` (override the header name with `identity_header=`). The client never
+sends `on_behalf_verified`; the server decides whether the person was verified.
+
+Errors match the local backends where possible: `InvalidFields`, `SecretNotFound`,
+`PermissionDenied` (check `.code` for `permission`, `identity_unverified`, `identity_mismatch`,
+or `no_token`), `SecretInUse`, `SecretUnreadable`. Timeouts, connection loss, HTTP `5xx`, and
+unknown error codes raise `StoreUnavailable`.
+
+Reads (`GET`, `resolve`) retry once on a transport error. `use` retries once only on
+`ConnectError` / `ConnectTimeout` before the request is sent; writes do not retry. The default
+timeout is five seconds per request. `open_store("remote-http", url=…, token=…)` opens the same
+client (no master key).
+
 ## local-sqlite
 
 One database file for `stdio-box` and for a secrets service that has no Postgres. The file is
@@ -193,7 +231,26 @@ These commands do not need the master key.
 
 `GET /healthz` is for a container health check. It needs no token and returns `{"status":"ok"}`
 or `{"status":"unavailable"}`. `GET /v1/health` is the protocol health document: any live `sst_`
-token is enough, and the body includes the key and backend fields.
+token is enough, and the body includes the key, backend, and `library_version` fields.
+
+## Container image
+
+`ghcr.io/keystone-codes/keystone-secrets` runs as uid `10001`, keeps SQLite data on a `0700`
+`/data` volume, and defaults to `SECRETS_BACKEND=local-sqlite` with
+`SECRETS_SQLITE_PATH=/data/secrets.sqlite3`. The master key file is **required**:
+`SECRETS_KEY_FILE` must point at a mode-`600` file **owned by uid `10001`** inside the
+container (bind-mount a host file only after `chown 10001` or copy it in). Without
+`SECRETS_KEY_FILE`, `serve` exits with a non-zero status. Health checks call
+`GET /healthz` with `wget`.
+
+The entrypoint is `keystone-secrets`, so the same image issues tokens:
+
+```bash
+docker run --rm -v secrets-data:/data -e SECRETS_KEY_FILE=/run/secrets/key \
+  -v /path/to/master.key:/run/secrets/key:ro \
+  ghcr.io/keystone-codes/keystone-secrets \
+  tokens issue --name my-svc --ns my-svc --grant use --out /data/my-svc.token
+```
 
 ### Embedding the core
 

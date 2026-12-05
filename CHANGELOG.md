@@ -12,6 +12,9 @@
 - Protocol v1 request bodies for bindings, resolve, public updates, and role replacement. `GET /v1/health` accepts any valid token.
 - Protocol server: `wire`, `ProtocolCore`, `sst_` service tokens, ES256 checks of `X-Keystone-Identity`, a Starlette app, `keystone-secrets serve`, and `tokens issue|list|revoke`. `GET /healthz` answers without a token.
 - `keystone_secrets.forms`: one-time form links (`SqliteFormLinks`, `PostgresFormLinks`), ru/en HTML page, `FormHandler` with CSRF, Origin/Host guards, rate limit, and `issued_for` binding.
+- `RemoteHttpStore` (`remote-http` optional extra) and `factory.open_store(..., url=, token=)` for protocol v1 over HTTP with `sst_` tokens and per-call `identity=`.
+- `StoreUnavailable`, `PermissionDenied.code`, and `Health.library_version` (also in `docs/protocol-v1.yaml`).
+- Conformance hook `store_as(caller)` for token-scoped tests; Docker image `ghcr.io/keystone-codes/keystone-secrets` (non-root, `tini`, `wget` health check).
 
 ### Changed
 

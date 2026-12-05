@@ -59,3 +59,25 @@ async def test_sqlite_without_path() -> None:
 async def test_unknown_backend() -> None:
     with pytest.raises(ValueError):
         await open_store("vault", master_key=secrets.token_urlsafe(32))
+
+
+async def test_remote_http_open() -> None:
+    token = "sst_" + "ab" * 6 + "_" + ("x" * 43)
+    store = await open_store("remote-http", url="http://secrets.test", token=token)
+    try:
+        assert store.__class__.__name__ == "RemoteHttpStore"
+    finally:
+        await store.close()
+
+
+async def test_remote_http_without_url() -> None:
+    with pytest.raises(ValueError, match="url"):
+        await open_store(
+            "remote-http",
+            token="sst_" + "ab" * 6 + "_" + ("x" * 43),
+        )
+
+
+async def test_remote_http_without_token() -> None:
+    with pytest.raises(ValueError, match="token"):
+        await open_store("remote-http", url="http://secrets.test")

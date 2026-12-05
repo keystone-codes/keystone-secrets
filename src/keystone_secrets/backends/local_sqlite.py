@@ -16,6 +16,7 @@ from typing import Any
 import anyio
 
 from keystone_secrets import audit as audit_mod
+from keystone_secrets._version import __version__
 from keystone_secrets.crypto import (
     INFO_AUDIT_SUB,
     INFO_VALUES,
@@ -991,6 +992,7 @@ class LocalSqliteStore:
                 key=self.key_state,
                 backend="local-sqlite",
                 schema_version=version,
+                library_version=__version__,
             )
 
     async def rekey(self, old_key: str) -> RekeyReport:

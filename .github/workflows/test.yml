@@ -47,3 +47,46 @@ jobs:
 
       - name: Build wheel
         run: uv build
+
+  image:
+    name: Container image smoke test
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Build image
+        run: docker build -t keystone-secrets:ci .
+
+      - name: Smoke test container
+        run: |
+          set -euo pipefail
+          d=$(mktemp -d)
+          chmod 700 "$d"
+          openssl rand -base64 48 > "$d/key"
+          chmod 600 "$d/key"
+          chown 10001:10001 "$d/key" || sudo chown 10001:10001 "$d/key"
+          cid=$(docker run -d --name keystone-secrets-ci \
+            -v "$d/key:/run/secrets/key:ro" \
+            -e SECRETS_KEY_FILE=/run/secrets/key \
+            keystone-secrets:ci)
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true; rm -rf "$d"' EXIT
+          for _ in $(seq 1 30); do
+            status=$(docker inspect --format '{{.State.Health.Status}}' "$cid" 2>/dev/null || echo starting)
+            test "$status" = healthy && break
+            sleep 2
+          done
+          test "$(docker inspect --format '{{.State.Health.Status}}' "$cid")" = healthy
+          test "$(docker exec "$cid" id -u)" -ne 0
+          docker run --rm \
+            -v "$d/key:/run/secrets/key:ro" \
+            -e SECRETS_KEY_FILE=/run/secrets/key \
+            -v ci-secrets-data:/data \
+            keystone-secrets:ci \
+            tokens issue --name ci --ns ci --grant read-meta --out /data/tok
+          docker rm -f "$cid" >/dev/null
+          if docker run --rm keystone-secrets:ci serve --listen 127.0.0.1:8080; then
+            echo "expected serve to fail without SECRETS_KEY_FILE"
+            exit 1
+          fi
+          docker volume rm ci-secrets-data >/dev/null 2>&1 || true

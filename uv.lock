@@ -324,6 +324,9 @@ conformance = [
 postgres = [
     { name = "asyncpg" },
 ]
+remote = [
+    { name = "httpx" },
+]
 server = [
     { name = "pyjwt", extra = ["crypto"] },
     { name = "starlette" },
@@ -345,13 +348,14 @@ requires-dist = [
     { name = "anyio", specifier = ">=4" },
     { name = "asyncpg", marker = "extra == 'postgres'", specifier = ">=0.30" },
     { name = "cryptography", specifier = ">=43" },
+    { name = "httpx", marker = "extra == 'remote'", specifier = ">=0.27" },
     { name = "pyjwt", extras = ["crypto"], marker = "extra == 'server'", specifier = ">=2.8" },
     { name = "pytest", marker = "extra == 'conformance'", specifier = ">=8" },
     { name = "pytest-asyncio", marker = "extra == 'conformance'", specifier = ">=0.24" },
     { name = "starlette", marker = "extra == 'server'", specifier = ">=0.40" },
     { name = "uvicorn", marker = "extra == 'server'", specifier = ">=0.30" },
 ]
-provides-extras = ["postgres", "conformance", "server"]
+provides-extras = ["postgres", "conformance", "server", "remote"]
 
 [package.metadata.requires-dev]
 dev = [

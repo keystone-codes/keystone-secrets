@@ -48,6 +48,13 @@ class SecretStoreConformance:
         )
 
     @pytest.fixture
+    def store_as(self, store):
+        async def _same(_caller: Caller) -> SecretStore:
+            return store
+
+        return _same
+
+    @pytest.fixture
     def rekey_supported(self) -> bool:
         return False
 
@@ -184,16 +191,20 @@ class SecretStoreConformance:
         await store.delete(ref, actor=actor)
         assert await store.meta(ref) is None
 
-    async def test_use_without_permission_denied(self, store: SecretStore, actor: Actor) -> None:
+    async def test_use_without_permission_denied(
+        self, store: SecretStore, actor: Actor, store_as
+    ) -> None:
         ref = SecretRef("keystone", Scope.CLIENT, "DENY", "s")
         await store.put(ref, {"token": "t"}, actor=actor)
         no_use = Caller("x", {"keystone": frozenset({Permission.READ_META})})
         with pytest.raises(PermissionDenied):
-            await store.use(ref, purpose="p", caller=no_use, on_behalf_of=None)
+            await (await store_as(no_use)).use(ref, purpose="p", caller=no_use, on_behalf_of=None)
         wrong_ns = Caller("x", {"other": frozenset({Permission.USE})})
         with pytest.raises(PermissionDenied):
-            await store.use(ref, purpose="p", caller=wrong_ns, on_behalf_of=None)
-        events = await store.audit(AuditFilter(event="denied"))
+            await (await store_as(wrong_ns)).use(
+                ref, purpose="p", caller=wrong_ns, on_behalf_of=None
+            )
+        events = await store.audit(AuditFilter(namespace="keystone", event="denied"))
         assert any(e.code == "permission" for e in events)
 
     async def test_use_requires_purpose(
