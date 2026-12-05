@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import json
 import os
@@ -253,6 +254,7 @@ class LocalSqliteStore:
         self._conn = conn
         self._path = path
         self._lock = threading.Lock()
+        self._put_async_lock = asyncio.Lock()
         self._master_key = master_key
         self._salt = salt
         self.key_state = key_state
@@ -326,32 +328,32 @@ class LocalSqliteStore:
         record_key = ref.key()
         repair = self.key_state == "key_mismatch"
 
-        version = await anyio.to_thread.run_sync(self._put_begin_tx, ref)
-        try:
-            nonce, ciphertext = await self._seal_row(ref, version, fields)
-        except Exception:
-            await anyio.to_thread.run_sync(self._put_abort_tx)
-            raise
-        row_key = self._keeper.row_key_id()
-        now = _iso(self._clock())
-        detail = {"via": actor.via, "version": version}
-        audit_mod.reject_detail(detail, set(fields.keys()), fields)
-
-        pending_event = await anyio.to_thread.run_sync(
-            self._put_finish_tx,
-            ref,
-            record_key,
-            actor,
-            version,
-            nonce,
-            ciphertext,
-            row_key,
-            public_json,
-            now,
-            detail,
-            fields,
-            repair,
-        )
+        async with self._put_async_lock:
+            version = await anyio.to_thread.run_sync(self._put_begin_tx, ref)
+            try:
+                nonce, ciphertext = await self._seal_row(ref, version, fields)
+                row_key = self._keeper.row_key_id()
+                now = _iso(self._clock())
+                detail = {"via": actor.via, "version": version}
+                audit_mod.reject_detail(detail, set(fields.keys()), fields)
+                pending_event = await anyio.to_thread.run_sync(
+                    self._put_finish_tx,
+                    ref,
+                    record_key,
+                    actor,
+                    version,
+                    nonce,
+                    ciphertext,
+                    row_key,
+                    public_json,
+                    now,
+                    detail,
+                    fields,
+                    repair,
+                )
+            except BaseException:
+                await anyio.to_thread.run_sync(self._put_abort_tx)
+                raise
         if repair:
             self.key_state = "ok"
         audit_mod.log_event(pending_event)

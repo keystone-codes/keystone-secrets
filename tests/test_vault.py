@@ -26,6 +26,7 @@ from keystone_secrets.protocol import (
     AuditFilter,
     Caller,
     Permission,
+    PermissionDenied,
     Scope,
     SecretRef,
     SecretUnreadable,
@@ -143,6 +144,119 @@ async def test_login_transport_error_is_store_unavailable(tmp_path: Path) -> Non
     with pytest.raises(StoreUnavailable, match="vault login failed"):
         await keeper.seal(ref, 1, {"v": "1"})
     await keeper.close()
+
+
+@pytest.mark.asyncio
+async def test_post_retries_once_after_403(tmp_path: Path) -> None:
+    sid = tmp_path / "sid"
+    sid.write_text("sid", encoding="utf-8")
+    sid.chmod(0o600)
+    post_hits = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal post_hits
+        if request.url.path.endswith("/auth/approle/login"):
+            return httpx.Response(200, json={"auth": {"client_token": "t", "lease_duration": 120}})
+        if request.method == "POST" and "/data/" in request.url.path:
+            post_hits += 1
+            if post_hits == 1:
+                return httpx.Response(403)
+            return httpx.Response(200, json={})
+        return httpx.Response(404)
+
+    keeper = VaultKeeper(
+        VaultConfig("http://vault", "role", str(sid)),
+        transport=httpx.MockTransport(handler),
+    )
+    ref = SecretRef("keystone", Scope.CLIENT, "W403", "s")
+    await keeper.seal(ref, 1, {"v": "1"})
+    assert post_hits == 2
+    await keeper.close()
+
+
+@pytest.mark.asyncio
+async def test_post_second_403_is_permission_denied(tmp_path: Path) -> None:
+    sid = tmp_path / "sid"
+    sid.write_text("sid", encoding="utf-8")
+    sid.chmod(0o600)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/auth/approle/login"):
+            return httpx.Response(200, json={"auth": {"client_token": "t", "lease_duration": 120}})
+        if request.method == "POST" and "/data/" in request.url.path:
+            return httpx.Response(403)
+        return httpx.Response(404)
+
+    keeper = VaultKeeper(
+        VaultConfig("http://vault", "role", str(sid)),
+        transport=httpx.MockTransport(handler),
+    )
+    ref = SecretRef("keystone", Scope.CLIENT, "W403B", "s")
+    with pytest.raises(PermissionDenied):
+        await keeper.seal(ref, 1, {"v": "1"})
+    await keeper.close()
+
+
+@pytest.mark.asyncio
+async def test_delete_retries_once_after_403(tmp_path: Path) -> None:
+    sid = tmp_path / "sid"
+    sid.write_text("sid", encoding="utf-8")
+    sid.chmod(0o600)
+    delete_hits = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal delete_hits
+        if request.url.path.endswith("/auth/approle/login"):
+            return httpx.Response(200, json={"auth": {"client_token": "t", "lease_duration": 120}})
+        if request.method == "DELETE":
+            delete_hits += 1
+            if delete_hits == 1:
+                return httpx.Response(403)
+            return httpx.Response(403)
+        return httpx.Response(404)
+
+    keeper = VaultKeeper(
+        VaultConfig("http://vault", "role", str(sid)),
+        transport=httpx.MockTransport(handler),
+    )
+    with pytest.raises(PermissionDenied):
+        await keeper._request_once("DELETE", "/v1/secret/metadata/x", retry_transport=False)
+    assert delete_hits == 2
+    await keeper.close()
+
+
+@pytest.mark.asyncio
+async def test_sqlite_put_cancel_during_keeper_does_not_deadlock(tmp_path: Path) -> None:
+    stall = asyncio.Event()
+
+    class _StallTransport(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/auth/approle/login"):
+                return httpx.Response(
+                    200, json={"auth": {"client_token": "t", "lease_duration": 120}}
+                )
+            await stall.wait()
+            return httpx.Response(200, json={})
+
+    sid = tmp_path / "sid"
+    sid.write_text("sid", encoding="utf-8")
+    sid.chmod(0o600)
+    cfg = VaultConfig("http://vault", "role", str(sid))
+    db = tmp_path / "cancel.sqlite3"
+    key = secrets.token_urlsafe(32)
+    keeper = VaultKeeper(cfg, transport=_StallTransport())
+    store = await LocalSqliteStore.open(master_key=key, path=db, keeper=keeper)
+    ref = SecretRef("keystone", Scope.CLIENT, "CN", "s")
+    actor = Actor(service="t", via="test")
+    task = asyncio.create_task(store.put(ref, {"v": "1"}, actor=actor))
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    meta = await asyncio.wait_for(store.meta(ref), timeout=2.0)
+    assert meta is None
+    stall.set()
+    await store.close()
 
 
 @pytest.mark.asyncio

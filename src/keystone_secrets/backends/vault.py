@@ -151,12 +151,7 @@ class VaultKeeper:
         path = vault_path(ref)
         url = f"/v1/{self._config.mount}/metadata/{path}"
         try:
-            response = await self._request_once(
-                "DELETE",
-                url,
-                retry_transport=False,
-                relogin_on_403=False,
-            )
+            response = await self._request_once("DELETE", url, retry_transport=False)
         except (StoreUnavailable, PermissionDenied):
             logger.warning("vault forget failed for path %s", path)
             return
@@ -168,12 +163,7 @@ class VaultKeeper:
         try:
             await self._ensure_token()
             url = f"/v1/{self._config.mount}/data/{_HEALTH_SUBPATH}"
-            response = await self._request(
-                "GET",
-                url,
-                retry_transport=True,
-                relogin_on_403=True,
-            )
+            response = await self._request("GET", url, retry_transport=True)
             if response.status_code in (200, 404):
                 return "ok"
         except (StoreUnavailable, PermissionDenied):
@@ -209,24 +199,21 @@ class VaultKeeper:
             self._lease_until = now + duration * 0.8
             return token
 
-    async def _request_once(
+    async def _dispatch(
         self,
         method: str,
         url: str,
         *,
-        json_body: dict | None = None,
+        headers: dict[str, str],
+        json_body: dict | None,
+        params: dict | None,
         retry_transport: bool,
-        relogin_on_403: bool,
-        params: dict | None = None,
     ) -> httpx.Response:
-        await self._ensure_token()
-        assert self._token is not None
-        headers = {"X-Vault-Token": self._token}
         transport_left = 2 if retry_transport else 1
         last_exc: Exception | None = None
         for attempt in range(transport_left):
             try:
-                response = await self._client.request(
+                return await self._client.request(
                     method,
                     url,
                     headers=headers,
@@ -239,24 +226,43 @@ class VaultKeeper:
                 if attempt + 1 < transport_left:
                     continue
                 raise StoreUnavailable("vault transport error") from exc
-            if response.status_code == 403 and relogin_on_403:
-                await self._ensure_token(force=True)
-                headers = {"X-Vault-Token": self._token}
-                response = await self._client.request(
-                    method,
-                    url,
-                    headers=headers,
-                    json=json_body,
-                    params=params,
-                    timeout=self._config.timeout,
-                )
-                if response.status_code == 403:
-                    raise PermissionDenied()
-            elif response.status_code == 403:
-                await self._ensure_token(force=True)
-                raise StoreUnavailable("vault request failed")
-            return response
         raise StoreUnavailable("vault transport error") from last_exc
+
+    async def _request_once(
+        self,
+        method: str,
+        url: str,
+        *,
+        json_body: dict | None = None,
+        retry_transport: bool,
+        params: dict | None = None,
+    ) -> httpx.Response:
+        await self._ensure_token()
+        assert self._token is not None
+        headers = {"X-Vault-Token": self._token}
+        response = await self._dispatch(
+            method,
+            url,
+            headers=headers,
+            json_body=json_body,
+            params=params,
+            retry_transport=retry_transport,
+        )
+        if response.status_code == 403:
+            await self._ensure_token(force=True)
+            assert self._token is not None
+            headers = {"X-Vault-Token": self._token}
+            response = await self._dispatch(
+                method,
+                url,
+                headers=headers,
+                json_body=json_body,
+                params=params,
+                retry_transport=retry_transport,
+            )
+            if response.status_code == 403:
+                raise PermissionDenied()
+        return response
 
     async def _request(
         self,
@@ -265,7 +271,6 @@ class VaultKeeper:
         *,
         json_body: dict | None = None,
         retry_transport: bool,
-        relogin_on_403: bool,
         params: dict | None = None,
     ) -> httpx.Response:
         return await self._request_once(
@@ -273,33 +278,23 @@ class VaultKeeper:
             url,
             json_body=json_body,
             retry_transport=retry_transport,
-            relogin_on_403=relogin_on_403,
             params=params,
         )
 
     async def _write_data(self, path: str, payload: dict) -> None:
         url = f"/v1/{self._config.mount}/data/{path}"
-        try:
-            response = await self._request_once(
-                "POST",
-                url,
-                json_body={"data": payload},
-                retry_transport=False,
-                relogin_on_403=False,
-            )
-        except PermissionDenied:
-            raise StoreUnavailable("vault write failed") from None
+        response = await self._request_once(
+            "POST",
+            url,
+            json_body={"data": payload},
+            retry_transport=False,
+        )
         if response.status_code >= 400:
             raise StoreUnavailable("vault write failed")
 
     async def _read_data(self, path: str, version: int) -> dict:
         url = f"/v1/{self._config.mount}/data/{path}"
-        response = await self._request(
-            "GET",
-            url,
-            retry_transport=True,
-            relogin_on_403=True,
-        )
+        response = await self._request("GET", url, retry_transport=True)
         if response.status_code == 404:
             raise SecretUnreadable()
         if response.status_code >= 400:
@@ -313,12 +308,7 @@ class VaultKeeper:
 
     async def _read_version_from_history(self, path: str, version: int) -> dict:
         meta_url = f"/v1/{self._config.mount}/metadata/{path}"
-        meta_resp = await self._request(
-            "GET",
-            meta_url,
-            retry_transport=True,
-            relogin_on_403=True,
-        )
+        meta_resp = await self._request("GET", meta_url, retry_transport=True)
         if meta_resp.status_code == 404:
             raise SecretUnreadable()
         if meta_resp.status_code >= 400:
@@ -335,7 +325,6 @@ class VaultKeeper:
                 "GET",
                 data_url,
                 retry_transport=True,
-                relogin_on_403=True,
                 params={"version": str(number)},
             )
             if response.status_code == 404:
