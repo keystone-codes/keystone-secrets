@@ -42,6 +42,7 @@ from keystone_secrets.protocol import (
     Subject,
     normalize_subject,
     validate_fields,
+    validate_public,
     validate_purpose,
 )
 
@@ -201,6 +202,11 @@ class LocalPostgresStore:
         if self._owns_pool:
             await self._pool.close()
 
+    @property
+    def pool(self) -> asyncpg.Pool:
+        """Shared pool for tables that live beside the secret store (SEC-3, SEC-5)."""
+        return self._pool
+
     async def put(
         self,
         ref: SecretRef,
@@ -210,7 +216,8 @@ class LocalPostgresStore:
         public: dict | None = None,
     ) -> SecretMeta:
         validate_fields(fields, public=public)
-        public_obj = public or {}
+        # None keeps the stored public object; a new row stores {}.
+        public_json = None if public is None else json.dumps(public)
         record_key = ref.key()
         async with self._pool.acquire() as conn, conn.transaction():
             row = await conn.fetchrow(
@@ -226,7 +233,7 @@ class LocalPostgresStore:
                 version = 1
             else:
                 version = int(row["version"]) + 1
-            nonce, ciphertext = seal(self._secrets_key, record_key, version, fields)
+            nonce, ciphertext = self._seal_row(ref, version, fields)
             now = self._clock()
             detail = {"via": actor.via, "version": version}
             audit_mod.reject_detail(detail, set(fields.keys()), fields)
@@ -235,13 +242,13 @@ class LocalPostgresStore:
                 INSERT INTO secret_values (
                     namespace, scope, scope_id, name, version, nonce, ciphertext,
                     key_id, public, created_at, updated_at, updated_by
-                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9::jsonb,$10,$10,$11)
+                ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,COALESCE($9::jsonb, '{}'::jsonb),$10,$10,$11)
                 ON CONFLICT (namespace, scope, scope_id, name) DO UPDATE SET
                     version = EXCLUDED.version,
                     nonce = EXCLUDED.nonce,
                     ciphertext = EXCLUDED.ciphertext,
                     key_id = EXCLUDED.key_id,
-                    public = EXCLUDED.public,
+                    public = COALESCE($9::jsonb, secret_values.public),
                     updated_at = EXCLUDED.updated_at,
                     updated_by = EXCLUDED.updated_by
                 """,
@@ -253,7 +260,7 @@ class LocalPostgresStore:
                 nonce,
                 ciphertext,
                 self._key_id,
-                json.dumps(public_obj),
+                public_json,
                 now,
                 actor.service,
             )
@@ -274,6 +281,47 @@ class LocalPostgresStore:
                 detail=detail,
                 field_names=set(fields.keys()),
                 field_values=fields,
+            )
+            audit_mod.log_event(event)
+        return await self._meta_row(ref)
+
+    async def update_public(self, ref: SecretRef, public: dict, *, actor: Actor) -> SecretMeta:
+        validate_public(public)
+        record_key = ref.key()
+        now = self._clock()
+        async with self._pool.acquire() as conn, conn.transaction():
+            row = await conn.fetchrow(
+                """
+                UPDATE secret_values
+                SET public = $5::jsonb, updated_at = $6, updated_by = $7
+                WHERE namespace = $1 AND scope = $2 AND scope_id = $3 AND name = $4
+                RETURNING version
+                """,
+                ref.namespace,
+                ref.scope.value,
+                ref.scope_id,
+                ref.name,
+                json.dumps(public),
+                now,
+                actor.service,
+            )
+            if row is None:
+                raise SecretNotFound(record_key)
+            version = int(row["version"])
+            detail = {"via": actor.via, "version": version, "public_only": True}
+            event = await _insert_audit(
+                conn,
+                self._audit_key,
+                now=now,
+                event="put",
+                namespace=ref.namespace,
+                ref=record_key,
+                service=actor.service,
+                person=actor.person,
+                person_verified=actor.person_verified,
+                outcome="ok",
+                detail=detail,
+                field_names=set(),
             )
             audit_mod.log_event(event)
         return await self._meta_row(ref)
@@ -443,6 +491,67 @@ class LocalPostgresStore:
                 return item
         raise RuntimeError("binding not found after insert")
 
+    async def bind_roles(
+        self,
+        namespace: str,
+        ordered: Sequence[tuple[str, SecretRef]],
+        *,
+        actor: Actor,
+    ) -> list[Binding]:
+        normalized = _normalize_role_bindings(namespace, ordered)
+        now = self._clock()
+        async with self._pool.acquire() as conn, conn.transaction():
+            for _subject, ref in normalized:
+                exists = await conn.fetchval(
+                    "SELECT 1 FROM secret_values WHERE namespace = $1 AND scope = $2 "
+                    "AND scope_id = $3 AND name = $4",
+                    ref.namespace,
+                    ref.scope.value,
+                    ref.scope_id,
+                    ref.name,
+                )
+                if not exists:
+                    raise SecretNotFound(ref.key())
+            await conn.execute("SET CONSTRAINTS secret_bindings_position DEFERRED")
+            await conn.execute(
+                "DELETE FROM secret_bindings WHERE namespace = $1 AND position IS NOT NULL",
+                namespace,
+            )
+            for position, (subject, ref) in enumerate(normalized, start=1):
+                await conn.execute(
+                    """
+                    INSERT INTO secret_bindings (
+                        namespace, subject, ref_scope, ref_scope_id, ref_name,
+                        position, created_at, created_by
+                    ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+                    """,
+                    namespace,
+                    subject,
+                    ref.scope.value,
+                    ref.scope_id,
+                    ref.name,
+                    position,
+                    now,
+                    actor.service,
+                )
+            detail = {"via": actor.via, "roles": len(normalized)}
+            event = await _insert_audit(
+                conn,
+                self._audit_key,
+                now=now,
+                event="bind",
+                namespace=namespace,
+                ref=None,
+                service=actor.service,
+                person=actor.person,
+                person_verified=actor.person_verified,
+                outcome="ok",
+                detail=detail,
+                field_names=set(),
+            )
+            audit_mod.log_event(event)
+        return [item for item in await self.bindings(namespace) if item.position is not None]
+
     async def unbind(self, namespace: str, subject: Subject, *, actor: Actor) -> None:
         normalized = normalize_subject(subject.value)
         async with self._pool.acquire() as conn, conn.transaction():
@@ -544,7 +653,9 @@ class LocalPostgresStore:
         purpose: str,
         caller: Caller,
         on_behalf_of: str | None,
+        on_behalf_verified: bool = False,
     ) -> dict[str, str]:
+        verified = _verified_flag(on_behalf_of, on_behalf_verified)
         if not caller.allows(ref.namespace, Permission.USE):
             now = self._clock()
             async with self._pool.acquire() as conn:
@@ -557,7 +668,7 @@ class LocalPostgresStore:
                     ref=ref.key(),
                     service=caller.service,
                     person=on_behalf_of,
-                    person_verified=False,
+                    person_verified=verified,
                     purpose=purpose,
                     outcome="denied",
                     code="permission",
@@ -588,7 +699,7 @@ class LocalPostgresStore:
                     ref=record_key,
                     service=caller.service,
                     person=on_behalf_of,
-                    person_verified=False,
+                    person_verified=verified,
                     purpose=purpose,
                     outcome="error",
                     code="not_found",
@@ -608,7 +719,7 @@ class LocalPostgresStore:
                     ref=record_key,
                     service=caller.service,
                     person=on_behalf_of,
-                    person_verified=False,
+                    person_verified=verified,
                     purpose=purpose,
                     outcome="error",
                     code="needs_reentry",
@@ -617,13 +728,7 @@ class LocalPostgresStore:
                 audit_mod.log_event(event)
             raise SecretUnreadable()
         try:
-            values = open_(
-                self._secrets_key,
-                record_key,
-                int(row["version"]),
-                row["nonce"],
-                row["ciphertext"],
-            )
+            values = self._open_row(ref, row)
         except SecretUnreadable:
             now = self._clock()
             async with self._pool.acquire() as conn:
@@ -636,7 +741,7 @@ class LocalPostgresStore:
                     ref=record_key,
                     service=caller.service,
                     person=on_behalf_of,
-                    person_verified=False,
+                    person_verified=verified,
                     purpose=purpose,
                     outcome="error",
                     code="needs_reentry",
@@ -656,7 +761,7 @@ class LocalPostgresStore:
                 ref=record_key,
                 service=caller.service,
                 person=on_behalf_of,
-                person_verified=False,
+                person_verified=verified,
                 purpose=purpose,
                 outcome="ok",
                 field_names=set(),
@@ -722,19 +827,12 @@ class LocalPostgresStore:
                     row["scope_id"],
                     row["name"],
                 )
-                record_key = ref.key()
                 try:
-                    values = open_(
-                        old_secrets,
-                        record_key,
-                        int(row["version"]),
-                        row["nonce"],
-                        row["ciphertext"],
-                    )
+                    values = self._open_row(ref, row, key=old_secrets)
                 except SecretUnreadable:
                     unreadable += 1
                     continue
-                nonce, ciphertext = seal(self._secrets_key, record_key, int(row["version"]), values)
+                nonce, ciphertext = self._seal_row(ref, int(row["version"]), values)
                 await conn.execute(
                     "UPDATE secret_values SET nonce = $1, ciphertext = $2, key_id = $3 "
                     "WHERE namespace = $4 AND scope = $5 AND scope_id = $6 AND name = $7",
@@ -766,6 +864,71 @@ class LocalPostgresStore:
             audit_mod.log_event(event)
         self.key_state = "ok"
         return RekeyReport(resealed=resealed, already_current=already, unreadable=unreadable)
+
+    async def purge_audit(self, older_than: datetime) -> int:
+        if older_than.tzinfo is None:
+            raise ValueError("older_than must be timezone-aware")
+        async with self._pool.acquire() as conn:
+            result = await conn.execute("DELETE FROM secret_audit WHERE at < $1", older_than)
+        deleted = int(str(result).split()[-1])
+        audit_mod.logger.info(
+            "%s",
+            json.dumps(
+                {
+                    "event": "purge_audit",
+                    "deleted": deleted,
+                    "older_than": older_than.isoformat(),
+                },
+                sort_keys=True,
+            ),
+        )
+        return deleted
+
+    async def record_denied(
+        self,
+        *,
+        namespace: str,
+        ref: str | None,
+        service: str,
+        code: str,
+        purpose: str | None = None,
+        person: str | None = None,
+        person_verified: bool = False,
+    ) -> None:
+        now = self._clock()
+        async with self._pool.acquire() as conn:
+            event = await _insert_audit(
+                conn,
+                self._audit_key,
+                now=now,
+                event="denied",
+                namespace=namespace,
+                ref=ref,
+                service=service,
+                person=person,
+                person_verified=person_verified,
+                purpose=purpose,
+                outcome="denied",
+                code=code,
+                field_names=set(),
+            )
+            audit_mod.log_event(event)
+
+    def _seal_row(
+        self, ref: SecretRef, version: int, fields: dict[str, str]
+    ) -> tuple[bytes, bytes]:
+        return seal(self._secrets_key, ref.key(), version, fields)
+
+    def _open_row(self, ref: SecretRef, row: Any, *, key: bytes | None = None) -> dict:
+        # rekey passes the previous values key; every other caller uses the current one.
+        material = self._secrets_key if key is None else key
+        return open_(
+            material,
+            ref.key(),
+            int(row["version"]),
+            bytes(row["nonce"]),
+            bytes(row["ciphertext"]),
+        )
 
     async def _meta_row(self, ref: SecretRef) -> SecretMeta:
         meta = await self.meta(ref)
@@ -882,6 +1045,28 @@ def _ref_from_binding_row(row: asyncpg.Record) -> SecretRef:
 
 def _role_name(subject: str) -> str:
     return subject.split(":", 1)[1] if subject.startswith("role:") else subject
+
+
+def _verified_flag(on_behalf_of: str | None, on_behalf_verified: bool) -> bool:
+    return bool(on_behalf_verified) and on_behalf_of is not None
+
+
+def _normalize_role_bindings(
+    namespace: str, ordered: Sequence[tuple[str, SecretRef]]
+) -> list[tuple[str, SecretRef]]:
+    normalized: list[tuple[str, SecretRef]] = []
+    seen: set[str] = set()
+    for subject, ref in ordered:
+        name = normalize_subject(subject)
+        if not name.startswith("role:"):
+            raise ValueError("bind_roles accepts only role subjects")
+        if name in seen:
+            raise ValueError("duplicate role")
+        seen.add(name)
+        if ref.namespace != namespace:
+            raise ValueError("ref belongs to another namespace")
+        normalized.append((name, ref))
+    return normalized
 
 
 async def _bind_role(

@@ -40,15 +40,25 @@ class TestLocalPostgres(SecretStoreConformance):
         return True
 
     @pytest.fixture
+    def purge_supported(self) -> bool:
+        return True
+
+    @pytest.fixture
+    def backend_ops_supported(self) -> bool:
+        return True
+
+    @pytest.fixture
     def master_key(self) -> str:
         return secrets.token_urlsafe(32)
 
     @pytest.fixture
-    async def make_store(self, pg_dsn: str, master_key: str):
+    async def make_store(self, pg_dsn: str, master_key: str, clock):
         stores: list[LocalPostgresStore] = []
 
         async def factory(key: str | None = None) -> LocalPostgresStore:
-            store = await LocalPostgresStore.open(master_key=key or master_key, dsn=pg_dsn)
+            store = await LocalPostgresStore.open(
+                master_key=key or master_key, dsn=pg_dsn, clock=clock
+            )
             stores.append(store)
             return store
 

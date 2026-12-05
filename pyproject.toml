@@ -1,11 +1,12 @@
 [project]
 name = "keystone-secrets"
-version = "0.1.0"
+version = "0.2.0"
 description = "Shared secret storage for the Keystone contour"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.12"
 dependencies = [
+    "anyio>=4",
     "cryptography>=43",
 ]
 

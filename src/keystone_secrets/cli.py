@@ -1,4 +1,4 @@
-"""CLI: rekey, put, schema install."""
+"""CLI: rekey, put, schema install, audit purge."""
 
 from __future__ import annotations
 
@@ -7,12 +7,11 @@ import asyncio
 import json
 import os
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from keystone_secrets.backends.local_postgres import (
-    LocalPostgresStore,
-    install_schema,
-)
+from keystone_secrets.backends.local_postgres import install_schema
+from keystone_secrets.factory import open_store
 from keystone_secrets.protocol import (
     Actor,
     InvalidFields,
@@ -30,19 +29,20 @@ def main() -> None:
 
 
 async def _amain() -> int:
-    parser = argparse.ArgumentParser(prog="keystone-secrets")
-    parser.add_argument("--key-file", help="Path to master key file (mode 600, owner you)")
-    parser.add_argument("--database-url", help="Postgres URL (overrides SECRETS_DATABASE_URL)")
+    common = _common_parser()
+    parser = argparse.ArgumentParser(prog="keystone-secrets", parents=[common])
     sub = parser.add_subparsers(dest="command", required=True)
 
-    rekey_p = sub.add_parser("rekey", help="Re-seal secrets with a new master key")
+    rekey_p = sub.add_parser(
+        "rekey", parents=[common], help="Re-seal secrets with a new master key"
+    )
     rekey_p.add_argument(
         "--old-key-file",
         required=True,
         help="Path to file with the previous master key, or - for stdin",
     )
 
-    put_p = sub.add_parser("put", help="Write a secret without echoing values")
+    put_p = sub.add_parser("put", parents=[common], help="Write a secret without echoing values")
     put_p.add_argument("namespace")
     put_p.add_argument("scope")
     put_p.add_argument("scope_id")
@@ -51,26 +51,37 @@ async def _amain() -> int:
     put_p.add_argument("--value-file", help="Single field value from a private file")
     put_p.add_argument("--field", default="value", help="Field name for --value-file")
 
-    schema = sub.add_parser("schema", help="Schema maintenance")
+    schema = sub.add_parser("schema", parents=[common], help="Schema maintenance")
     schema_sub = schema.add_subparsers(dest="schema_cmd", required=True)
-    schema_sub.add_parser("install", help="Install SCHEMA_V1 when absent")
+    schema_sub.add_parser("install", parents=[common], help="Install the store schema when absent")
+
+    audit = sub.add_parser("audit", parents=[common], help="Audit log maintenance")
+    audit_sub = audit.add_subparsers(dest="audit_cmd", required=True)
+    purge = audit_sub.add_parser(
+        "purge", parents=[common], help="Delete audit rows older than N days"
+    )
+    purge.add_argument("--days", required=True, type=int)
 
     args = parser.parse_args()
-    if args.database_url:
-        os.environ["SECRETS_DATABASE_URL"] = args.database_url
     if args.command == "schema":
         if args.schema_cmd == "install":
-            return await _cmd_schema_install()
+            return await _cmd_schema_install(args)
+        return 2
+    if args.command == "audit" and args.audit_cmd == "purge" and args.days < 1:
+        print("--days must be an integer >= 1", file=sys.stderr)
         return 2
 
     try:
-        master_key = _master_key(args.key_file)
+        master_key = _master_key(getattr(args, "key_file", None))
     except (_CliError, KeyTooShort) as exc:
         print(str(exc), file=sys.stderr)
         return 2
 
     try:
-        store = await _open_store(master_key)
+        store = await _open_store(args, master_key)
+    except _CliError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
     except (SchemaMissing, SecretsError) as exc:
         print(str(exc), file=sys.stderr)
         return 1
@@ -80,13 +91,21 @@ async def _amain() -> int:
             return await _cmd_rekey(store, args.old_key_file)
         if args.command == "put":
             return await _cmd_put(store, args)
+        if args.command == "audit" and args.audit_cmd == "purge":
+            return await _cmd_audit_purge(store, args.days)
     finally:
         await store.close()
     return 1
 
 
-async def _cmd_schema_install() -> int:
-    dsn = _database_url()
+async def _cmd_schema_install(args: argparse.Namespace) -> int:
+    backend = _backend_name(args)
+    if backend == "local-sqlite":
+        return _install_sqlite(args)
+    if backend != "local-postgres":
+        print(f"unknown backend: {backend}", file=sys.stderr)
+        return 2
+    dsn = _database_url(args)
     if not dsn:
         print("SECRETS_DATABASE_URL is required", file=sys.stderr)
         return 2
@@ -101,10 +120,34 @@ async def _cmd_schema_install() -> int:
     return 0
 
 
-async def _cmd_rekey(store: LocalPostgresStore, old_key_path: str) -> int:
+def _install_sqlite(args: argparse.Namespace) -> int:
+    path = _sqlite_path(args)
+    if not path:
+        print("SECRETS_SQLITE_PATH is required", file=sys.stderr)
+        return 2
+    from keystone_secrets.backends.local_sqlite import (
+        migrate,
+        schema_version,
+        secure_files,
+        sqlite_connect,
+    )
+
+    db_path = Path(path)
+    conn = sqlite_connect(db_path)
+    try:
+        before = schema_version(conn)
+        after = migrate(conn, db_path, datetime.now(timezone.utc))
+        secure_files(db_path)
+    finally:
+        conn.close()
+    print("installed" if after > before else "already present")
+    return 0
+
+
+async def _cmd_rekey(store: object, old_key_path: str) -> int:
     try:
         old_key = _read_private_file(old_key_path).strip("\n")
-        report = await store.rekey(old_key)
+        report = await store.rekey(old_key)  # type: ignore[attr-defined]
     except (_CliError, KeyTooShort, SecretsError) as exc:
         print(str(exc), file=sys.stderr)
         return 2 if isinstance(exc, _CliError) else 1
@@ -115,7 +158,7 @@ async def _cmd_rekey(store: LocalPostgresStore, old_key_path: str) -> int:
     return 0 if report.unreadable == 0 else 3
 
 
-async def _cmd_put(store: LocalPostgresStore, args: argparse.Namespace) -> int:
+async def _cmd_put(store: object, args: argparse.Namespace) -> int:
     scope_id = "" if args.scope_id == "-" else args.scope_id
     try:
         ref = SecretRef(
@@ -157,7 +200,7 @@ async def _cmd_put(store: LocalPostgresStore, args: argparse.Namespace) -> int:
         return 2
     actor = Actor(service="keystone-secrets", via="cli")
     try:
-        meta = await store.put(ref, fields, actor=actor)
+        meta = await store.put(ref, fields, actor=actor)  # type: ignore[attr-defined]
     except InvalidFields as exc:
         print(str(exc), file=sys.stderr)
         return 2
@@ -166,6 +209,41 @@ async def _cmd_put(store: LocalPostgresStore, args: argparse.Namespace) -> int:
         return 1
     print(f"{ref.key()} version={meta.version}")
     return 0
+
+
+async def _cmd_audit_purge(store: object, days: int) -> int:
+    older_than = datetime.now(timezone.utc) - timedelta(days=days)
+    deleted = await store.purge_audit(older_than)  # type: ignore[attr-defined]
+    print(f"deleted={deleted}")
+    return 0
+
+
+def _common_parser() -> argparse.ArgumentParser:
+    # SUPPRESS so a subparser that did not see the flag keeps a value already
+    # parsed by the parent (flags before the command, or between schema and install).
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
+        "--key-file",
+        default=argparse.SUPPRESS,
+        help="Path to master key file (mode 600, owner you)",
+    )
+    common.add_argument(
+        "--backend",
+        choices=["local-postgres", "local-sqlite"],
+        default=argparse.SUPPRESS,
+        help="Store backend (default: SECRETS_BACKEND or local-postgres)",
+    )
+    common.add_argument(
+        "--database-url",
+        default=argparse.SUPPRESS,
+        help="Postgres URL (overrides SECRETS_DATABASE_URL)",
+    )
+    common.add_argument(
+        "--db",
+        default=argparse.SUPPRESS,
+        help="SQLite file path (overrides SECRETS_SQLITE_PATH)",
+    )
+    return common
 
 
 class _CliError(Exception):
@@ -186,15 +264,28 @@ def _master_key(key_file: str | None = None) -> str:
     return key
 
 
-def _database_url() -> str | None:
-    return os.environ.get("SECRETS_DATABASE_URL")
+def _backend_name(args: argparse.Namespace) -> str:
+    return getattr(args, "backend", None) or os.environ.get("SECRETS_BACKEND") or "local-postgres"
 
 
-async def _open_store(master_key: str) -> LocalPostgresStore:
-    dsn = _database_url()
-    if not dsn:
-        raise _CliError("SECRETS_DATABASE_URL is required")
-    return await LocalPostgresStore.open(master_key=master_key, dsn=dsn)
+def _database_url(args: argparse.Namespace) -> str | None:
+    return getattr(args, "database_url", None) or os.environ.get("SECRETS_DATABASE_URL")
+
+
+def _sqlite_path(args: argparse.Namespace) -> str | None:
+    return getattr(args, "db", None) or os.environ.get("SECRETS_SQLITE_PATH")
+
+
+async def _open_store(args: argparse.Namespace, master_key: str) -> object:
+    try:
+        return await open_store(
+            _backend_name(args),
+            master_key=master_key,
+            database_url=_database_url(args),
+            sqlite_path=_sqlite_path(args),
+        )
+    except ValueError as exc:
+        raise _CliError(str(exc)) from exc
 
 
 def _read_private_file(path: str) -> str:
