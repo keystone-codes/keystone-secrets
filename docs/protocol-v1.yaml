@@ -14,7 +14,7 @@ components:
     bearer:
       type: http
       scheme: bearer
-      description: Service token `sst_…` (issued by SEC-3)
+      description: Service token of the form `sst_<id>_<secret>`.
   parameters:
     PathNs:
       name: ns
@@ -37,7 +37,9 @@ components:
       name: X-Keystone-Identity
       in: header
       required: false
-      description: Optional signed gateway attestation about the acting person.
+      description: >-
+        ES256 identity attestation checked against the gateway JWKS. A strict service
+        token requires it on every call that names a person.
       schema:
         type: string
   schemas:
@@ -152,7 +154,17 @@ components:
       properties:
         code:
           type: string
-          enum: [invalid, no_token, permission, not_found, in_use, unreadable, unavailable]
+          enum:
+            - invalid
+            - no_token
+            - permission
+            - identity_unverified
+            - identity_mismatch
+            - not_found
+            - in_use
+            - too_large
+            - unreadable
+            - unavailable
         detail: { type: string }
     UpdatePublicRequest:
       type: object
@@ -218,7 +230,8 @@ paths:
         "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/SecretMeta" } } } }
         "400": { description: invalid }
         "401": { description: no_token }
-        "403": { description: permission }
+        "403": { description: permission, identity_unverified, or identity_mismatch }
+        "413": { description: too_large }
     patch:
       summary: Replace public fields without rewriting the secret value
       x-permission: write
@@ -237,8 +250,9 @@ paths:
         "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/SecretMeta" } } } }
         "400": { description: invalid }
         "401": { description: no_token }
-        "403": { description: permission }
+        "403": { description: permission, identity_unverified, or identity_mismatch }
         "404": { description: not_found }
+        "413": { description: too_large }
     get:
       summary: Read secret metadata
       x-permission: read-meta
@@ -261,7 +275,9 @@ paths:
         - { $ref: "#/components/parameters/KeystoneIdentity" }
       responses:
         "204": { description: deleted }
+        "403": { description: permission, identity_unverified, or identity_mismatch }
         "409": { description: in_use }
+        "413": { description: too_large }
   /v1/secrets/{ns}:
     get:
       summary: List secrets in a namespace
@@ -286,6 +302,8 @@ paths:
             schema: { $ref: "#/components/schemas/BindRequest" }
       responses:
         "200": { description: OK }
+        "403": { description: permission, identity_unverified, or identity_mismatch }
+        "413": { description: too_large }
     delete:
       summary: Remove a binding
       x-permission: bind
@@ -295,6 +313,8 @@ paths:
         - { $ref: "#/components/parameters/KeystoneIdentity" }
       responses:
         "204": { description: deleted }
+        "403": { description: permission, identity_unverified, or identity_mismatch }
+        "413": { description: too_large }
     get:
       summary: List bindings
       x-permission: bind
@@ -323,7 +343,9 @@ paths:
                 type: array
                 items: { $ref: "#/components/schemas/Binding" }
         "400": { description: invalid }
+        "403": { description: permission, identity_unverified, or identity_mismatch }
         "404": { description: not_found }
+        "413": { description: too_large }
   /v1/resolve/{ns}:
     post:
       summary: Resolve a binding to a secret ref
@@ -342,7 +364,9 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ResolveResponse" }
+        "403": { description: permission, identity_unverified, or identity_mismatch }
         "404": { description: not_found }
+        "413": { description: too_large }
   /v1/use/{ns}:
     post:
       summary: Decrypt and return secret field values
@@ -357,8 +381,9 @@ paths:
             schema: { $ref: "#/components/schemas/UseRequest" }
       responses:
         "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/UseResponse" } } } }
-        "403": { description: permission }
+        "403": { description: permission, identity_unverified, or identity_mismatch }
         "404": { description: not_found }
+        "413": { description: too_large }
         "422": { description: unreadable }
   /v1/audit:
     get:
@@ -386,3 +411,26 @@ paths:
       responses:
         "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Health" } } } }
         "503": { description: unavailable }
+  /healthz:
+    get:
+      summary: Process health check without a service token
+      security: []
+      responses:
+        "200":
+          description: ok
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: { type: string, enum: [ok] }
+        "503":
+          description: unavailable
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: { type: string, enum: [unavailable] }
