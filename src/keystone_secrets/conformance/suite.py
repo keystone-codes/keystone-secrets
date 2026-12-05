@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 import secrets
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -17,6 +18,7 @@ from keystone_secrets.protocol import (
     PermissionDenied,
     Scope,
     SecretInUse,
+    SecretNotFound,
     SecretRef,
     SecretStore,
     SecretUnreadable,
@@ -48,6 +50,23 @@ class SecretStoreConformance:
     @pytest.fixture
     def rekey_supported(self) -> bool:
         return False
+
+    @pytest.fixture
+    def purge_supported(self) -> bool:
+        return False
+
+    @pytest.fixture
+    def backend_ops_supported(self) -> bool:
+        return False
+
+    @pytest.fixture
+    def verified_flag_honored(self) -> bool:
+        return True
+
+    @pytest.fixture
+    def clock(self) -> _Clock:
+        """Clock passed to backends that honor `purge_audit` thresholds."""
+        return _Clock()
 
     async def test_put_meta_use_round_trip(
         self, store: SecretStore, actor: Actor, use_caller: Caller
@@ -324,3 +343,208 @@ class SecretStoreConformance:
         await store.bind("keystone", Subject.parse(f"user:{email}"), ref, actor=actor)
         blob = "\n".join(await raw_rows()) + caplog.text
         assert email not in blob
+
+    async def test_put_without_public_keeps_public(self, store: SecretStore, actor: Actor) -> None:
+        ref = SecretRef("keystone", Scope.CLIENT, "PUB", "s")
+        await store.put(ref, {"v": "1"}, actor=actor, public={"a": 1})
+        await store.put(ref, {"v": "2"}, actor=actor)
+        kept = await store.meta(ref)
+        assert kept is not None
+        assert kept.public == {"a": 1}
+        await store.put(ref, {"v": "3"}, actor=actor, public={})
+        cleared = await store.meta(ref)
+        assert cleared is not None
+        assert cleared.public == {}
+
+    async def test_update_public_keeps_value_and_version(
+        self, store: SecretStore, actor: Actor, use_caller: Caller
+    ) -> None:
+        ref = SecretRef("keystone", Scope.CLIENT, "UP", "s")
+        await store.put(ref, {"v": "secret-value"}, actor=actor, public={"a": 1})
+        meta = await store.update_public(ref, {"b": 2}, actor=actor)
+        assert meta.version == 1
+        assert meta.public == {"b": 2}
+        used = await store.use(ref, purpose="sync", caller=use_caller, on_behalf_of=None)
+        assert used == {"v": "secret-value"}
+        events = await store.audit(AuditFilter(namespace="keystone", event="put"))
+        public_only = [
+            event for event in events if event.detail and event.detail.get("public_only")
+        ]
+        assert len(public_only) == 1
+        assert public_only[0].detail is not None
+        assert public_only[0].detail["version"] == 1
+        assert public_only[0].detail["public_only"] is True
+
+    async def test_update_public_missing_secret(self, store: SecretStore, actor: Actor) -> None:
+        ref = SecretRef("keystone", Scope.CLIENT, "MISS", "s")
+        with pytest.raises(SecretNotFound):
+            await store.update_public(ref, {"a": 1}, actor=actor)
+
+    async def test_update_public_on_needs_reentry_row(
+        self, store: SecretStore, actor: Actor, make_store
+    ) -> None:
+        ref = SecretRef("keystone", Scope.CLIENT, "RE", "s")
+        await store.put(ref, {"v": "1"}, actor=actor, public={"a": 1})
+        other = await make_store(secrets.token_urlsafe(32))
+        meta = await other.update_public(ref, {"b": 2}, actor=actor)
+        assert meta.version == 1
+        assert meta.state == "needs_reentry"
+        assert meta.public == {"b": 2}
+
+    async def test_bind_roles_replaces_order(self, store: SecretStore, actor: Actor) -> None:
+        refs = [SecretRef("keystone", Scope.CLIENT, f"BO{i}", f"s{i}") for i in range(3)]
+        for ref in refs:
+            await store.put(ref, {"v": ref.name}, actor=actor)
+        await store.bind("keystone", Subject.parse("user:ann"), refs[0], actor=actor)
+        await store.bind("keystone", Subject.parse("default"), refs[1], actor=actor)
+        await store.bind("keystone", Subject.parse("role:r1"), refs[0], actor=actor, position=1)
+        await store.bind("keystone", Subject.parse("role:r2"), refs[1], actor=actor, position=2)
+        await store.bind("keystone", Subject.parse("role:r3"), refs[2], actor=actor, position=3)
+        before = await store.audit(AuditFilter(namespace="keystone", event="bind"))
+        replaced = await store.bind_roles(
+            "keystone",
+            [("role:r3", refs[2]), ("role:r1", refs[0])],
+            actor=actor,
+        )
+        assert [item.subject for item in replaced] == ["role:r3", "role:r1"]
+        assert [item.position for item in replaced] == [1, 2]
+        subjects = {item.subject for item in await store.bindings("keystone")}
+        assert "user:ann" in subjects
+        assert "default" in subjects
+        assert "role:r2" not in subjects
+        events = await store.audit(AuditFilter(namespace="keystone", event="bind"))
+        assert len(events) == len(before) + 1
+        detail = events[-1].detail
+        assert events[-1].ref is None
+        assert detail is not None
+        assert detail["roles"] == 2
+
+    async def test_bind_roles_is_atomic(self, store: SecretStore, actor: Actor) -> None:
+        ref = SecretRef("keystone", Scope.CLIENT, "ATOM", "s")
+        await store.put(ref, {"v": "1"}, actor=actor)
+        await store.bind("keystone", Subject.parse("role:keep"), ref, actor=actor, position=1)
+        other = SecretRef("other", Scope.CLIENT, "Z", "s")
+        await store.put(other, {"v": "1"}, actor=actor)
+        before = await store.audit(AuditFilter(namespace="keystone", event="bind"))
+        missing = SecretRef("keystone", Scope.CLIENT, "NOPE", "missing")
+        with pytest.raises(SecretNotFound):
+            await store.bind_roles(
+                "keystone",
+                [("role:keep", ref), ("role:other", missing)],
+                actor=actor,
+            )
+        with pytest.raises(ValueError):
+            await store.bind_roles(
+                "keystone",
+                [("role:keep", ref), ("role:keep", ref)],
+                actor=actor,
+            )
+        with pytest.raises(ValueError):
+            await store.bind_roles("keystone", [("role:keep", other)], actor=actor)
+        roles = [item for item in await store.bindings("keystone") if item.position is not None]
+        assert [(item.subject, item.position) for item in roles] == [("role:keep", 1)]
+        after = await store.audit(AuditFilter(namespace="keystone", event="bind"))
+        assert len(after) == len(before)
+
+    async def test_bind_roles_empty_clears_roles(self, store: SecretStore, actor: Actor) -> None:
+        ref = SecretRef("keystone", Scope.CLIENT, "CLR", "s")
+        await store.put(ref, {"v": "1"}, actor=actor)
+        await store.bind("keystone", Subject.parse("user:ann"), ref, actor=actor)
+        await store.bind("keystone", Subject.parse("role:r1"), ref, actor=actor, position=1)
+        cleared = await store.bind_roles("keystone", [], actor=actor)
+        assert cleared == []
+        subjects = {item.subject for item in await store.bindings("keystone")}
+        assert subjects == {"user:ann"}
+
+    async def test_use_on_behalf_verified_flag(
+        self,
+        store: SecretStore,
+        actor: Actor,
+        use_caller: Caller,
+        verified_flag_honored: bool,
+    ) -> None:
+        if not verified_flag_honored:
+            pytest.skip("verified flag is not honored")
+        ref = SecretRef("keystone", Scope.CLIENT, "VF", "s")
+        await store.put(ref, {"v": "1"}, actor=actor)
+        await store.use(
+            ref,
+            purpose="sync",
+            caller=use_caller,
+            on_behalf_of="ann",
+            on_behalf_verified=True,
+        )
+        await store.use(
+            ref,
+            purpose="sync",
+            caller=use_caller,
+            on_behalf_of="ann",
+            on_behalf_verified=False,
+        )
+        await store.use(
+            ref,
+            purpose="sync",
+            caller=use_caller,
+            on_behalf_of=None,
+            on_behalf_verified=True,
+        )
+        events = [
+            event for event in await store.audit(AuditFilter(event="use")) if event.outcome == "ok"
+        ]
+        assert [event.person_verified for event in events] == [True, False, False]
+
+    async def test_purge_audit(
+        self,
+        store: SecretStore,
+        actor: Actor,
+        purge_supported: bool,
+        clock: _Clock,
+    ) -> None:
+        if not purge_supported:
+            pytest.skip("purge not supported")
+        ref = SecretRef("keystone", Scope.CLIENT, "PRG", "s")
+        await store.put(ref, {"v": "1"}, actor=actor)
+        early = clock.current
+        clock.advance(days=10)
+        await store.put(ref, {"v": "2"}, actor=actor)
+        deleted = await store.purge_audit(early + timedelta(days=1))
+        assert deleted == 1
+        remaining = await store.audit(AuditFilter(namespace="keystone"))
+        assert len(remaining) == 1
+        assert remaining[0].detail is not None
+        assert remaining[0].detail["version"] == 2
+
+    async def test_record_denied(self, store: SecretStore, backend_ops_supported: bool) -> None:
+        if not backend_ops_supported:
+            pytest.skip("backend ops not supported")
+        await store.record_denied(
+            namespace="keystone",
+            ref="keystone/client/X/n",
+            service="gateway",
+            code="identity_unverified",
+            purpose="sync",
+            person="ann@example.com",
+            person_verified=False,
+        )
+        events = await store.audit(AuditFilter(namespace="keystone", event="denied"))
+        assert events
+        row = events[-1]
+        assert row.event == "denied"
+        assert row.outcome == "denied"
+        assert row.code == "identity_unverified"
+        assert row.person_hash is not None
+        assert _HEX16.fullmatch(row.person_hash)
+        assert "ann@example.com" not in row.person_hash
+
+
+class _Clock:
+    """Mutable clock shared by a conformance store and `test_purge_audit`."""
+
+    def __init__(self) -> None:
+        self.current = datetime(2024, 6, 1, 12, 0, tzinfo=timezone.utc)
+
+    def __call__(self) -> datetime:
+        return self.current
+
+    def advance(self, *, days: int = 0) -> None:
+        self.current = self.current + timedelta(days=days)

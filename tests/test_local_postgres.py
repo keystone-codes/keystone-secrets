@@ -1,12 +1,15 @@
 import asyncio
+import hashlib
 import os
 import secrets
+from datetime import datetime
 
 import asyncpg
 import pytest
 
 from keystone_secrets.backends.local_postgres import (
     DROP_V1,
+    SCHEMA_V1,
     LocalPostgresStore,
     install_schema,
 )
@@ -80,3 +83,34 @@ async def test_drop_v1_removes_tables(pg_dsn: str, clean_db: None) -> None:
     )
     assert missing
     await conn.close()
+
+
+def test_schema_unchanged() -> None:
+    digest = hashlib.sha256("\n".join(SCHEMA_V1).encode()).hexdigest()
+    assert digest == "de80673efeae1d8b09de0effb99ac448ccd0ec6cfdc5770c11092a21e500d99c"
+
+
+async def test_pool_property(pg_dsn: str, clean_db: None) -> None:
+    conn = await asyncpg.connect(pg_dsn)
+    await install_schema(conn)
+    await conn.close()
+    key = secrets.token_urlsafe(32)
+    store = await LocalPostgresStore.open(master_key=key, dsn=pg_dsn)
+    try:
+        async with store.pool.acquire() as borrowed:
+            assert await borrowed.fetchval("SELECT 1") == 1
+    finally:
+        await store.close()
+
+
+async def test_purge_audit_requires_timezone(pg_dsn: str, clean_db: None) -> None:
+    conn = await asyncpg.connect(pg_dsn)
+    await install_schema(conn)
+    await conn.close()
+    key = secrets.token_urlsafe(32)
+    store = await LocalPostgresStore.open(master_key=key, dsn=pg_dsn)
+    try:
+        with pytest.raises(ValueError):
+            await store.purge_audit(datetime(2024, 1, 1))
+    finally:
+        await store.close()

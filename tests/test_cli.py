@@ -214,3 +214,137 @@ def test_missing_master_key(pg_dsn: str, schema_ready: None, tmp_path: Path) -> 
         cwd=str(root),
     )
     assert proc.returncode == 2
+
+
+def test_sqlite_put_and_rekey(tmp_path: Path) -> None:
+    secret = "sqlite-cli-secret"
+    key = secrets.token_urlsafe(32)
+    new_key = secrets.token_urlsafe(32)
+    value_file = tmp_path / "value.txt"
+    value_file.write_text(secret, encoding="utf-8")
+    value_file.chmod(stat.S_IRUSR | stat.S_IWUSR)
+    db = tmp_path / "secrets.sqlite3"
+    common = {"SECRETS_SQLITE_PATH": str(db)}
+    put = _run_cli(
+        "put",
+        "keystone",
+        "client",
+        "SQL",
+        "demo",
+        "--backend",
+        "local-sqlite",
+        "--db",
+        str(db),
+        "--value-file",
+        str(value_file),
+        env={**common, "KEYSTONE_SECRETS_KEY": key},
+    )
+    assert put.returncode == 0
+    assert "version=1" in put.stdout
+    _assert_no_secrets(put, secret, key, new_key)
+    old_file = tmp_path / "old.key"
+    old_file.write_text(key, encoding="utf-8")
+    old_file.chmod(stat.S_IRUSR | stat.S_IWUSR)
+    rekey = _run_cli(
+        "rekey",
+        "--backend",
+        "local-sqlite",
+        "--db",
+        str(db),
+        "--old-key-file",
+        str(old_file),
+        env={**common, "KEYSTONE_SECRETS_KEY": new_key},
+    )
+    assert rekey.returncode == 0
+    assert "resealed=" in rekey.stdout
+    _assert_no_secrets(rekey, secret, key, new_key)
+
+
+def test_audit_purge_days(tmp_path: Path) -> None:
+    secret = "purge-cli-secret"
+    key = secrets.token_urlsafe(32)
+    value_file = tmp_path / "value.txt"
+    value_file.write_text(secret, encoding="utf-8")
+    value_file.chmod(stat.S_IRUSR | stat.S_IWUSR)
+    db = tmp_path / "secrets.sqlite3"
+    env = {
+        "SECRETS_BACKEND": "local-sqlite",
+        "SECRETS_SQLITE_PATH": str(db),
+        "KEYSTONE_SECRETS_KEY": key,
+    }
+    put = _run_cli(
+        "put",
+        "keystone",
+        "client",
+        "PRG",
+        "demo",
+        "--value-file",
+        str(value_file),
+        env=env,
+    )
+    assert put.returncode == 0
+    purged = _run_cli("audit", "purge", "--days", "1", env=env)
+    assert purged.returncode == 0
+    assert "deleted=" in purged.stdout
+    _assert_no_secrets(purged, secret, key)
+
+
+def test_audit_purge_bad_days() -> None:
+    proc = _run_cli("audit", "purge", "--days", "0")
+    assert proc.returncode == 2
+
+
+def test_schema_install_sqlite(tmp_path: Path) -> None:
+    db = tmp_path / "secrets.sqlite3"
+    first = _run_cli("schema", "install", "--backend", "local-sqlite", "--db", str(db))
+    assert first.returncode == 0
+    assert first.stdout.strip() == "installed"
+    second = _run_cli("schema", "install", "--backend", "local-sqlite", "--db", str(db))
+    assert second.returncode == 0
+    assert second.stdout.strip() == "already present"
+    assert stat.S_IMODE(db.stat().st_mode) == 0o600
+
+
+def test_backend_from_env(tmp_path: Path) -> None:
+    secret = "env-cli-secret"
+    key = secrets.token_urlsafe(32)
+    value_file = tmp_path / "value.txt"
+    value_file.write_text(secret, encoding="utf-8")
+    value_file.chmod(stat.S_IRUSR | stat.S_IWUSR)
+    db = tmp_path / "secrets.sqlite3"
+    proc = _run_cli(
+        "put",
+        "keystone",
+        "client",
+        "ENV",
+        "demo",
+        "--value-file",
+        str(value_file),
+        env={
+            "SECRETS_BACKEND": "local-sqlite",
+            "SECRETS_SQLITE_PATH": str(db),
+            "KEYSTONE_SECRETS_KEY": key,
+        },
+    )
+    assert proc.returncode == 0
+    assert "version=1" in proc.stdout
+    _assert_no_secrets(proc, secret, key)
+
+
+def test_unknown_backend() -> None:
+    key = secrets.token_urlsafe(32)
+    proc = _run_cli(
+        "audit",
+        "purge",
+        "--days",
+        "1",
+        env={"SECRETS_BACKEND": "not-a-backend", "KEYSTONE_SECRETS_KEY": key},
+    )
+    assert proc.returncode == 2
+    assert key not in proc.stdout + proc.stderr
+
+
+def _assert_no_secrets(proc: subprocess.CompletedProcess[str], *hidden: str) -> None:
+    blob = proc.stdout + proc.stderr
+    for item in hidden:
+        assert item not in blob

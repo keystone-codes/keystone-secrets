@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.2.0] - Unreleased
+
+### Added
+
+- `local-sqlite` backend: one file created mode 0600, WAL after migration, forward-only migrations with a backup, and refusal to open a database newer than this library.
+- `SecretStore.update_public`, `SecretStore.bind_roles`, and `use(..., on_behalf_verified=)`.
+- Backend operations `purge_audit` and `record_denied` on both local backends, and `LocalPostgresStore.pool`.
+- `keystone_secrets.factory.open_store`.
+- CLI `--backend`, `--db`, `SECRETS_BACKEND`, `SECRETS_SQLITE_PATH`, and `audit purge --days N`.
+- Protocol v1 request bodies for bindings, resolve, public updates, and role replacement. `GET /v1/health` accepts any valid token.
+
+### Changed
+
+- `put(public=None)` keeps the current public fields. `public={}` clears them.
+- Library version is 0.2.0. The release tag waits until the server, forms, and HTTP client are in.
+
 ## [0.1.0] - 2026-11-26
 
 ### Added

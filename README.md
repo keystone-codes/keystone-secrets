@@ -9,11 +9,23 @@ that returns decrypted values, with purpose logging and caller permission checks
 - **SecretRef** — namespace, scope (`platform`, `client`, `project`, …), `scope_id`, and name.
   String form `ref.key()` is used in audit rows and in the registry (URL-encoded segments).
 - **Bindings** — `user:<sub>`, `role:<name>` (ordered by `position`), or `default` per namespace.
+  `bind_roles` replaces every role binding in one shot and leaves `user:` and `default` in place.
 - **resolve** — user binding, then first matching role by position, then default.
 - **SecretMeta** — version, `ready` / `needs_reentry`, and non-secret `public` fields; never values.
+- **update_public** — replace `public` without opening the value or bumping `version`.
+- **use(..., on_behalf_verified=)** — the store writes the flag into the audit row. It trusts the
+  caller; the caller decides whether the person was checked. A flag with no person is stored as false.
 
 Values are available only through **`use(ref, purpose=…, caller=…)`**. The store checks
 `caller.allows(namespace, "use")`; denial writes a `denied` audit event with `code=permission`.
+
+`put(public=None)` leaves the current public object as it is (a new secret starts as `{}`).
+Pass `public={}` to clear it.
+
+### No `use()` cache
+
+Every read of a value leaves the store and writes an audit row. There is no short-lived cache.
+`audit purge` is what keeps the log from growing without bound.
 
 ## local-postgres
 
@@ -32,6 +44,29 @@ fields = await store.use(ref, purpose="webhook", caller=caller, on_behalf_of=Non
 await store.close()
 ```
 
+## local-sqlite
+
+One database file for `stdio-box` and for a secrets service that has no Postgres. The file is
+created mode `0600`. WAL is turned on only after migrations accept the schema. A non-empty
+database is copied beside the file before a migration, and at most three copies are kept.
+Opening a database newer than this library fails and does not change the file.
+
+```python
+from keystone_secrets.backends.local_sqlite import LocalSqliteStore
+
+store = await LocalSqliteStore.open(
+    master_key=os.environ["KEYSTONE_SECRETS_KEY"],
+    path=os.environ["SECRETS_SQLITE_PATH"],
+)
+```
+
+## Operations that are not part of the protocol
+
+`rekey`, `purge_audit`, and `record_denied` run on the host that holds the database. They are
+not HTTP routes: a network client must not rotate the master key, delete audit history, or
+forge a `denied` row. `record_denied` exists so a layer above the store (the protocol server)
+can still leave an audit row when it refuses a call the store itself does not authorize.
+
 ### Master key
 
 Set **`KEYSTONE_SECRETS_KEY`** to at least **32 UTF-8 bytes**. Without the correct key,
@@ -45,20 +80,27 @@ re-entering secrets.
 |---------|---------|
 | `keystone-secrets put …` | Write fields from `--from-file` JSON or `--value-file` (mode `600`, owned by you) |
 | `keystone-secrets rekey --old-key-file …` | Re-seal with a new master key |
-| `keystone-secrets schema install` | Apply `SCHEMA_V1` to an empty database |
+| `keystone-secrets schema install` | Apply the schema when it is absent |
+| `keystone-secrets audit purge --days N` | Delete audit rows older than N days (`N` ≥ 1) and print `deleted=<n>` |
 
-Environment: `SECRETS_DATABASE_URL`, `KEYSTONE_SECRETS_KEY`. Exit codes: `0` ok, `1` store error,
-`2` usage, `3` rekey with unreadable rows.
+`--backend local-postgres|local-sqlite` selects the store (default: `SECRETS_BACKEND`, or
+`local-postgres` when that is unset). `--db` / `SECRETS_SQLITE_PATH` is the SQLite file.
+`--database-url` / `SECRETS_DATABASE_URL` is the Postgres URL. The master key is
+`KEYSTONE_SECRETS_KEY` or `--key-file`.
+
+Exit codes: `0` ok, `1` store error, `2` usage, `3` rekey with unreadable rows. The CLI does
+not print keys or secret values.
 
 ## Versions
 
 | Version | Delivered |
 |---------|-----------|
 | **0.1.0** | Protocol models, crypto, `local-postgres`, OpenAPI v1 doc, conformance suite, CLI |
-| 0.2.0 | `local-sqlite`, `remote-http`, server, extended tests |
-| 0.3.0 | Vault backend |
+| **0.2.0** | `local-sqlite`, `update_public`, `bind_roles`, `on_behalf_verified`, `purge_audit`, server, `remote-http`, forms |
+| 0.3.0 | `vault` |
 
-HTTP API shape: [`docs/protocol-v1.yaml`](docs/protocol-v1.yaml) (server is SEC-3).
+The 0.2.0 tag is cut after the server, forms, and HTTP client land. HTTP API shape:
+[`docs/protocol-v1.yaml`](docs/protocol-v1.yaml).
 
 ## Origin
 

@@ -4,9 +4,12 @@ from pathlib import Path
 import yaml
 
 from keystone_secrets.backends.local_postgres import SCHEMA_V1
+from keystone_secrets.backends.local_sqlite import SCHEMA_V1 as SQLITE_SCHEMA_V1
 from keystone_secrets.protocol import (
     PROTOCOL_V1_ROUTES,
+    TOKEN_ONLY,
     AuditEvent,
+    AuditFilter,
     Binding,
     Health,
     Permission,
@@ -70,14 +73,17 @@ def test_permissions_are_declared() -> None:
         for op in item.values()
         if isinstance(op, dict) and "x-permission" in op
     }
-    assert perms <= {p.value for p in Permission}
+    assert perms <= {p.value for p in Permission} | {TOKEN_ONLY}
 
 
 _IDENTITY_OPS = {
     ("PUT", "/v1/secrets/{ns}/{scope}/{scope_id}/{name}"),
+    ("PATCH", "/v1/secrets/{ns}/{scope}/{scope_id}/{name}"),
     ("DELETE", "/v1/secrets/{ns}/{scope}/{scope_id}/{name}"),
     ("PUT", "/v1/bindings/{ns}"),
+    ("PUT", "/v1/bindings/{ns}/roles"),
     ("DELETE", "/v1/bindings/{ns}"),
+    ("POST", "/v1/resolve/{ns}"),
     ("POST", "/v1/use/{ns}"),
 }
 
@@ -128,3 +134,57 @@ def test_health_keeps_bearer_security() -> None:
     spec = _load_spec()
     health = spec["paths"]["/v1/health"]["get"]
     assert "security" not in health
+
+
+_BODY_OPS = (
+    ("put", "/v1/secrets/{ns}/{scope}/{scope_id}/{name}"),
+    ("patch", "/v1/secrets/{ns}/{scope}/{scope_id}/{name}"),
+    ("put", "/v1/bindings/{ns}"),
+    ("put", "/v1/bindings/{ns}/roles"),
+    ("post", "/v1/resolve/{ns}"),
+    ("post", "/v1/use/{ns}"),
+)
+
+
+def _schema_ref(op: dict) -> str | None:
+    body = op.get("requestBody")
+    if not isinstance(body, dict):
+        return None
+    for media in body.get("content", {}).values():
+        schema = media.get("schema", {})
+        if isinstance(schema, dict) and "$ref" in schema:
+            return schema["$ref"]
+    return None
+
+
+def test_request_bodies_present() -> None:
+    spec = _load_spec()
+    for method, path in _BODY_OPS:
+        ref = _schema_ref(spec["paths"][path][method])
+        assert ref is not None and ref.startswith("#/components/schemas/"), (method, path)
+    delete_op = spec["paths"]["/v1/bindings/{ns}"]["delete"]
+    names = [item.get("name") for item in delete_op.get("parameters", []) if isinstance(item, dict)]
+    assert "subject" in names
+
+
+def test_audit_query_matches_filter() -> None:
+    spec = _load_spec()
+    names = [item["name"] for item in spec["paths"]["/v1/audit"]["get"]["parameters"]]
+    expected = ["ns" if item.name == "namespace" else item.name for item in fields(AuditFilter)]
+    assert names == expected
+
+
+def test_audit_event_enum_matches_sqlite_ddl() -> None:
+    spec = _load_spec()
+    yaml_events = set(spec["components"]["schemas"]["AuditEvent"]["properties"]["event"]["enum"])
+    audit_sql = next(
+        statement
+        for statement in SQLITE_SCHEMA_V1
+        if statement.startswith("CREATE TABLE secret_audit")
+    )
+    import re
+
+    match = re.search(r"event\s+TEXT NOT NULL CHECK \(event IN \(([^)]+)\)\)", audit_sql)
+    assert match is not None
+    ddl_events = set(re.findall(r"'([^']+)'", match.group(1)))
+    assert ddl_events == yaml_events

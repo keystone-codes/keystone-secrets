@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 from datetime import datetime
@@ -244,19 +245,34 @@ class RekeyReport:
     unreadable: int
 
 
+# `token` is not a namespace permission: any valid token is enough.
+TOKEN_ONLY = "token"
+
+
 PROTOCOL_V1_ROUTES: tuple[tuple[str, str, str], ...] = (
     ("PUT", "/v1/secrets/{ns}/{scope}/{scope_id}/{name}", "write"),
+    ("PATCH", "/v1/secrets/{ns}/{scope}/{scope_id}/{name}", "write"),
     ("GET", "/v1/secrets/{ns}/{scope}/{scope_id}/{name}", "read-meta"),
     ("DELETE", "/v1/secrets/{ns}/{scope}/{scope_id}/{name}", "write"),
     ("GET", "/v1/secrets/{ns}", "read-meta"),
     ("PUT", "/v1/bindings/{ns}", "bind"),
+    ("PUT", "/v1/bindings/{ns}/roles", "bind"),
     ("DELETE", "/v1/bindings/{ns}", "bind"),
     ("GET", "/v1/bindings/{ns}", "bind"),
     ("POST", "/v1/resolve/{ns}", "read-meta"),
     ("POST", "/v1/use/{ns}", "use"),
     ("GET", "/v1/audit", "audit"),
-    ("GET", "/v1/health", "read-meta"),
+    ("GET", "/v1/health", TOKEN_ONLY),
 )
+
+
+def validate_public(public: dict) -> None:
+    """Reject a public object that is not a JSON object or is larger than 16 KiB."""
+    if not isinstance(public, dict):
+        raise InvalidFields("public must be an object")
+    encoded = json.dumps(public, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    if len(encoded) > _MAX_PUBLIC_JSON:
+        raise InvalidFields("public exceeds size limit")
 
 
 def validate_fields(
@@ -276,13 +292,7 @@ def validate_fields(
         if len(value.encode("utf-8")) > _MAX_FIELD_VALUE:
             raise InvalidFields(f"field {name} exceeds size limit")
     if public is not None:
-        if not isinstance(public, dict):
-            raise InvalidFields("public must be an object")
-        import json
-
-        encoded = json.dumps(public, separators=(",", ":"), sort_keys=True).encode("utf-8")
-        if len(encoded) > _MAX_PUBLIC_JSON:
-            raise InvalidFields("public exceeds size limit")
+        validate_public(public)
         overlap = set(public) & set(fields)
         if overlap:
             raise InvalidFields("public keys overlap fields: " + ", ".join(sorted(overlap)))
@@ -303,6 +313,8 @@ class SecretStore(Protocol):
         actor: Actor,
         public: dict | None = None,
     ) -> SecretMeta: ...
+
+    async def update_public(self, ref: SecretRef, public: dict, *, actor: Actor) -> SecretMeta: ...
 
     async def meta(self, ref: SecretRef) -> SecretMeta | None: ...
 
@@ -325,6 +337,14 @@ class SecretStore(Protocol):
         position: int | None = None,
     ) -> Binding: ...
 
+    async def bind_roles(
+        self,
+        namespace: str,
+        ordered: Sequence[tuple[str, SecretRef]],
+        *,
+        actor: Actor,
+    ) -> list[Binding]: ...
+
     async def unbind(self, namespace: str, subject: Subject, *, actor: Actor) -> None: ...
 
     async def bindings(self, namespace: str) -> list[Binding]: ...
@@ -344,6 +364,7 @@ class SecretStore(Protocol):
         purpose: str,
         caller: Caller,
         on_behalf_of: str | None,
+        on_behalf_verified: bool = False,
     ) -> dict[str, str]: ...
 
     async def audit(self, filter: AuditFilter) -> list[AuditEvent]: ...

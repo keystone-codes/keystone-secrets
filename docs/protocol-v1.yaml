@@ -3,10 +3,10 @@ info:
   title: Keystone Secrets Protocol
   version: "1.0"
   description: >-
-    HTTP API for shared secret storage. Until 1.0.0, protocol v1 changes only by adding fields.
+      HTTP API for shared secret storage. Until 1.0.0, protocol v1 changes only by adding fields.
 servers:
   - url: https://secrets.example
-    description: Placeholder (server implementation is SEC-3)
+    description: "server is `keystone-secrets serve` (0.2.0)"
 security:
   - bearer: []
 components:
@@ -150,8 +150,54 @@ components:
       type: object
       required: [code]
       properties:
-        code: { type: string }
+        code:
+          type: string
+          enum: [invalid, no_token, permission, not_found, in_use, unreadable, unavailable]
         detail: { type: string }
+    UpdatePublicRequest:
+      type: object
+      required: [public]
+      properties:
+        public: { type: object, additionalProperties: true }
+    BindRequest:
+      type: object
+      required: [subject, ref]
+      properties:
+        subject: { type: string }
+        ref: { $ref: "#/components/schemas/SecretRef" }
+        position:
+          type: ["integer", "null"]
+          description: Only for a role subject. Omit it for `user:` and `default`.
+    BindRolesRequest:
+      type: object
+      required: [roles]
+      properties:
+        roles:
+          type: array
+          items:
+            type: object
+            required: [role, ref]
+            properties:
+              role:
+                type: string
+                description: Role subject of the form `role:<name>`.
+              ref: { $ref: "#/components/schemas/SecretRef" }
+    ResolveRequest:
+      type: object
+      required: [sub, roles]
+      properties:
+        sub: { type: string }
+        roles:
+          type: array
+          items: { type: string }
+    ResolveResponse:
+      type: object
+      required: [ref]
+      properties:
+        ref:
+          oneOf:
+            - { $ref: "#/components/schemas/SecretRef" }
+            - { type: "null" }
 paths:
   /v1/secrets/{ns}/{scope}/{scope_id}/{name}:
     put:
@@ -173,6 +219,26 @@ paths:
         "400": { description: invalid }
         "401": { description: no_token }
         "403": { description: permission }
+    patch:
+      summary: Replace public fields without rewriting the secret value
+      x-permission: write
+      parameters:
+        - { $ref: "#/components/parameters/PathNs" }
+        - { name: scope, in: path, required: true, schema: { type: string } }
+        - { $ref: "#/components/parameters/PathScopeId" }
+        - { name: name, in: path, required: true, schema: { type: string } }
+        - { $ref: "#/components/parameters/KeystoneIdentity" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/UpdatePublicRequest" }
+      responses:
+        "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/SecretMeta" } } } }
+        "400": { description: invalid }
+        "401": { description: no_token }
+        "403": { description: permission }
+        "404": { description: not_found }
     get:
       summary: Read secret metadata
       x-permission: read-meta
@@ -213,6 +279,11 @@ paths:
       parameters:
         - { $ref: "#/components/parameters/PathNs" }
         - { $ref: "#/components/parameters/KeystoneIdentity" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/BindRequest" }
       responses:
         "200": { description: OK }
     delete:
@@ -220,6 +291,7 @@ paths:
       x-permission: bind
       parameters:
         - { $ref: "#/components/parameters/PathNs" }
+        - { name: subject, in: query, required: true, schema: { type: string } }
         - { $ref: "#/components/parameters/KeystoneIdentity" }
       responses:
         "204": { description: deleted }
@@ -230,14 +302,46 @@ paths:
         - { $ref: "#/components/parameters/PathNs" }
       responses:
         "200": { description: OK }
+  /v1/bindings/{ns}/roles:
+    put:
+      summary: Replace every role binding in order
+      x-permission: bind
+      parameters:
+        - { $ref: "#/components/parameters/PathNs" }
+        - { $ref: "#/components/parameters/KeystoneIdentity" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/BindRolesRequest" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Binding" }
+        "400": { description: invalid }
+        "404": { description: not_found }
   /v1/resolve/{ns}:
     post:
       summary: Resolve a binding to a secret ref
       x-permission: read-meta
       parameters:
         - { $ref: "#/components/parameters/PathNs" }
+        - { $ref: "#/components/parameters/KeystoneIdentity" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ResolveRequest" }
       responses:
-        "200": { description: OK }
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ResolveResponse" }
         "404": { description: not_found }
   /v1/use/{ns}:
     post:
@@ -261,14 +365,24 @@ paths:
       summary: Query audit log
       x-permission: audit
       parameters:
-        - { name: ns, in: query, schema: { type: string } }
+        - { name: ns, in: query, required: true, schema: { type: string } }
+        - { name: ref, in: query, schema: { type: string } }
+        - { name: event, in: query, schema: { type: string } }
         - { name: since, in: query, schema: { type: string, format: date-time } }
+        - { name: limit, in: query, schema: { type: integer, maximum: 1000 } }
       responses:
-        "200": { description: OK }
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/AuditEvent" }
   /v1/health:
     get:
       summary: Health check
-      x-permission: read-meta
+      description: Any valid `sst_` token is enough.
+      x-permission: token
       responses:
         "200": { description: OK, content: { application/json: { schema: { $ref: "#/components/schemas/Health" } } } }
         "503": { description: unavailable }
