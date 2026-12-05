@@ -326,88 +326,32 @@ class LocalSqliteStore:
         record_key = ref.key()
         repair = self.key_state == "key_mismatch"
 
-        def start_tx() -> int:
-            with self._lock:
-                self._conn.execute("BEGIN IMMEDIATE")
-                row = self._conn.execute(
-                    "SELECT version FROM secret_values "
-                    "WHERE namespace = ? AND scope = ? AND scope_id = ? AND name = ?",
-                    (ref.namespace, ref.scope.value, ref.scope_id, ref.name),
-                ).fetchone()
-                return 1 if row is None else int(row["version"]) + 1
-
-        version = await anyio.to_thread.run_sync(start_tx)
+        version = await anyio.to_thread.run_sync(self._put_begin_tx, ref)
         try:
             nonce, ciphertext = await self._seal_row(ref, version, fields)
         except Exception:
-            await anyio.to_thread.run_sync(self._rollback_open_tx)
+            await anyio.to_thread.run_sync(self._put_abort_tx)
             raise
         row_key = self._keeper.row_key_id()
         now = _iso(self._clock())
         detail = {"via": actor.via, "version": version}
         audit_mod.reject_detail(detail, set(fields.keys()), fields)
-        pending_event: AuditEvent | None = None
 
-        def commit_tx() -> AuditEvent:
-            with self._lock:
-                try:
-                    self._conn.execute(
-                        """
-                        INSERT INTO secret_values (
-                            namespace, scope, scope_id, name, version, nonce, ciphertext,
-                            key_id, public, created_at, updated_at, updated_by
-                        ) VALUES (?,?,?,?,?,?,?,?,COALESCE(?, '{}'),?,?,?)
-                        ON CONFLICT (namespace, scope, scope_id, name) DO UPDATE SET
-                            version = excluded.version,
-                            nonce = excluded.nonce,
-                            ciphertext = excluded.ciphertext,
-                            key_id = excluded.key_id,
-                            public = COALESCE(?, secret_values.public),
-                            updated_at = excluded.updated_at,
-                            updated_by = excluded.updated_by
-                        """,
-                        (
-                            ref.namespace,
-                            ref.scope.value,
-                            ref.scope_id,
-                            ref.name,
-                            version,
-                            nonce,
-                            ciphertext,
-                            row_key,
-                            public_json,
-                            now,
-                            now,
-                            actor.service,
-                            public_json,
-                        ),
-                    )
-                    if repair:
-                        _write_key_check(self._conn, self._master_key, self._salt)
-                    event = _insert_audit(
-                        self._conn,
-                        self._audit_key,
-                        now=now,
-                        event="put",
-                        namespace=ref.namespace,
-                        ref=record_key,
-                        service=actor.service,
-                        person=actor.person,
-                        person_verified=actor.person_verified,
-                        outcome="ok",
-                        detail=detail,
-                        field_names=set(fields.keys()),
-                        field_values=fields,
-                    )
-                    self._conn.execute("COMMIT")
-                    return event
-                except Exception:
-                    self._conn.execute("ROLLBACK")
-                    raise
-                finally:
-                    secure_files(self._path)
-
-        pending_event = await anyio.to_thread.run_sync(commit_tx)
+        pending_event = await anyio.to_thread.run_sync(
+            self._put_finish_tx,
+            ref,
+            record_key,
+            actor,
+            version,
+            nonce,
+            ciphertext,
+            row_key,
+            public_json,
+            now,
+            detail,
+            fields,
+            repair,
+        )
         if repair:
             self.key_state = "ok"
         audit_mod.log_event(pending_event)
@@ -416,12 +360,104 @@ class LocalSqliteStore:
             raise SecretNotFound(ref.key())
         return meta
 
-    def _rollback_open_tx(self) -> None:
-        with self._lock:
-            try:
-                self._conn.execute("ROLLBACK")
-            finally:
-                secure_files(self._path)
+    def _put_begin_tx(self, ref: SecretRef) -> int:
+        self._lock.acquire()
+        try:
+            self._conn.execute("BEGIN IMMEDIATE")
+            row = self._conn.execute(
+                "SELECT version FROM secret_values "
+                "WHERE namespace = ? AND scope = ? AND scope_id = ? AND name = ?",
+                (ref.namespace, ref.scope.value, ref.scope_id, ref.name),
+            ).fetchone()
+            return 1 if row is None else int(row["version"]) + 1
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            self._lock.release()
+            secure_files(self._path)
+            raise
+
+    def _put_abort_tx(self) -> None:
+        if not self._lock.locked():
+            return
+        try:
+            self._conn.execute("ROLLBACK")
+        finally:
+            self._lock.release()
+            secure_files(self._path)
+
+    def _put_finish_tx(
+        self,
+        ref: SecretRef,
+        record_key: str,
+        actor: Actor,
+        version: int,
+        nonce: bytes,
+        ciphertext: bytes,
+        row_key: str,
+        public_json: str | None,
+        now: str,
+        detail: dict,
+        fields: dict[str, str],
+        repair: bool,
+    ) -> AuditEvent:
+        assert self._lock.locked()
+        try:
+            self._conn.execute(
+                """
+                INSERT INTO secret_values (
+                    namespace, scope, scope_id, name, version, nonce, ciphertext,
+                    key_id, public, created_at, updated_at, updated_by
+                ) VALUES (?,?,?,?,?,?,?,?,COALESCE(?, '{}'),?,?,?)
+                ON CONFLICT (namespace, scope, scope_id, name) DO UPDATE SET
+                    version = excluded.version,
+                    nonce = excluded.nonce,
+                    ciphertext = excluded.ciphertext,
+                    key_id = excluded.key_id,
+                    public = COALESCE(?, secret_values.public),
+                    updated_at = excluded.updated_at,
+                    updated_by = excluded.updated_by
+                """,
+                (
+                    ref.namespace,
+                    ref.scope.value,
+                    ref.scope_id,
+                    ref.name,
+                    version,
+                    nonce,
+                    ciphertext,
+                    row_key,
+                    public_json,
+                    now,
+                    now,
+                    actor.service,
+                    public_json,
+                ),
+            )
+            if repair:
+                _write_key_check(self._conn, self._master_key, self._salt)
+            event = _insert_audit(
+                self._conn,
+                self._audit_key,
+                now=now,
+                event="put",
+                namespace=ref.namespace,
+                ref=record_key,
+                service=actor.service,
+                person=actor.person,
+                person_verified=actor.person_verified,
+                outcome="ok",
+                detail=detail,
+                field_names=set(fields.keys()),
+                field_values=fields,
+            )
+            self._conn.execute("COMMIT")
+            return event
+        except Exception:
+            self._conn.execute("ROLLBACK")
+            raise
+        finally:
+            self._lock.release()
+            secure_files(self._path)
 
     async def update_public(self, ref: SecretRef, public: dict, *, actor: Actor) -> SecretMeta:
         return await anyio.to_thread.run_sync(self._update_public_sync, ref, public, actor)

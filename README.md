@@ -60,9 +60,22 @@ Environment (see also the Docker image section):
 | `VAULT_SECRET_ID_FILE` | File mode `600` with the AppRole secret id |
 | `VAULT_MOUNT` | KV mount (default `secret`) |
 
-KV path shape: `<mount>/<ns>/<scope>/<scope_id or "-">/<name>`, with a single-segment namespace
-expanded to two segments (`keystone` → `keystone/_/`). Example policy paths:
-`<mount>/data/keystone/_/*`, `<mount>/data/stdio-box/*`.
+KV path under `<mount>/data/…`: namespace is always two segments (a single segment is padded
+with `_`, e.g. `keystone` → `keystone/_`); then scope, then `scope_id` (`-` when empty).
+Project `scope_id` values such as `A/p1` become two path segments (`A` and `p1`), not `%2F`.
+Examples: `keystone/_/project/A/p1/integrations.telegram.bot_token`,
+`stdio-box/atlassian/platform/-/work-account`.
+
+Vault policy (replace `<mount>` with your mount, default `secret`):
+
+```
+path "<mount>/data/*" {
+  capabilities = ["create", "read", "update"]
+}
+path "<mount>/metadata/*" {
+  capabilities = ["read", "delete", "list"]
+}
+```
 
 Install with `pip install 'keystone-secrets[vault]'` or `uv sync --extra vault`.
 

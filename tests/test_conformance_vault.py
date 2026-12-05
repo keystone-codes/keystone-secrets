@@ -127,9 +127,7 @@ def vault_session_postgres(tmp_path_factory):
 
 
 class _VaultConformance(SecretStoreConformance):
-    async def test_update_public_on_needs_reentry_row(
-        self, store, actor, make_store
-    ) -> None:
+    async def test_update_public_on_needs_reentry_row(self, store, actor, make_store) -> None:
         ref = SecretRef("keystone", Scope.CLIENT, "RE", "s")
         await store.put(ref, {"v": "1"}, actor=actor, public={"a": 1})
         other = await make_store(secrets.token_urlsafe(32))

@@ -6,9 +6,14 @@ import asyncio
 import logging
 import os
 import secrets
+import signal
+import socket
 import sqlite3
 import subprocess
 import sys
+import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 import httpx
@@ -38,13 +43,13 @@ _ROOT = Path(__file__).resolve().parents[1]
 def test_vault_path_is_unambiguous() -> None:
     a = SecretRef("a/project", Scope.CLIENT, "y", "n")
     b = SecretRef("a", Scope.PROJECT, "client/y", "n")
-    pa = vault_path(a)
-    pb = vault_path(b)
-    assert pa != pb
-    platform = SecretRef("stdio-box/atlassian", Scope.PLATFORM, "", "work-account")
-    assert vault_path(platform).endswith("/platform/-/work-account")
-    single = SecretRef("keystone", Scope.PROJECT, "A/p1", "integrations.telegram.bot_token")
-    assert vault_path(single).startswith("keystone/_/project/")
+    assert vault_path(a) != vault_path(b)
+    keystone_project = SecretRef(
+        "keystone", Scope.PROJECT, "A/p1", "integrations.telegram.bot_token"
+    )
+    assert vault_path(keystone_project) == "keystone/_/project/A/p1/integrations.telegram.bot_token"
+    platform_ref = SecretRef("stdio-box/atlassian", Scope.PLATFORM, "", "work-account")
+    assert vault_path(platform_ref) == "stdio-box/atlassian/platform/-/work-account"
     weird = SecretRef("keystone", Scope.CLIENT, "a%?#b", "n")
     assert "%25" in vault_path(weird) and "%3F" in vault_path(weird) and "%23" in vault_path(weird)
 
@@ -97,6 +102,46 @@ async def test_secrets_not_logged(caplog: pytest.LogCaptureFixture, tmp_path: Pa
     assert "tok-abc" not in caplog.text
     assert secret_id not in caplog.text
     assert "y" not in caplog.text
+    await keeper.close()
+
+
+@pytest.mark.asyncio
+async def test_open_propagates_store_unavailable(tmp_path: Path) -> None:
+    sid = tmp_path / "sid"
+    sid.write_text("sid", encoding="utf-8")
+    sid.chmod(0o600)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/auth/approle/login"):
+            return httpx.Response(200, json={"auth": {"client_token": "t", "lease_duration": 120}})
+        raise httpx.ConnectError("down")
+
+    keeper = VaultKeeper(
+        VaultConfig("http://vault", "role", str(sid)),
+        transport=httpx.MockTransport(handler),
+    )
+    ref = SecretRef("keystone", Scope.CLIENT, "SU", "s")
+    with pytest.raises(StoreUnavailable):
+        await keeper.open(ref, 1, b"", b"")
+    await keeper.close()
+
+
+@pytest.mark.asyncio
+async def test_login_transport_error_is_store_unavailable(tmp_path: Path) -> None:
+    sid = tmp_path / "sid"
+    sid.write_text("sid", encoding="utf-8")
+    sid.chmod(0o600)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("vault down")
+
+    keeper = VaultKeeper(
+        VaultConfig("http://vault", "role", str(sid)),
+        transport=httpx.MockTransport(handler),
+    )
+    ref = SecretRef("keystone", Scope.CLIENT, "LT", "s")
+    with pytest.raises(StoreUnavailable, match="vault login failed"):
+        await keeper.seal(ref, 1, {"v": "1"})
     await keeper.close()
 
 
@@ -525,3 +570,95 @@ def test_cli_rekey_vault_prints_nothing_to_do(tmp_path: Path, vault_dev) -> None
     )
     assert proc.returncode == 0
     assert "nothing to do" in proc.stderr
+
+
+def test_serve_vault_sqlite_starts(tmp_path: Path, vault_dev) -> None:
+    _client, cfg, _headers = vault_dev
+    db = tmp_path / "serve.sqlite3"
+    key_path = tmp_path / "key"
+    key = secrets.token_urlsafe(32)
+    key_path.write_text(key, encoding="utf-8")
+    key_path.chmod(0o600)
+    env = os.environ.copy()
+    for name in (
+        "SECRETS_KEY_FILE",
+        "SECRETS_DATABASE_URL",
+        "SECRETS_BACKEND",
+        "SECRETS_SQLITE_PATH",
+        "VAULT_ADDR",
+        "VAULT_ROLE_ID",
+        "VAULT_SECRET_ID_FILE",
+    ):
+        env.pop(name, None)
+    env["PYTHONPATH"] = str(_ROOT / "src")
+    env.update(
+        {
+            "VAULT_ADDR": cfg.addr,
+            "VAULT_ROLE_ID": cfg.role_id,
+            "VAULT_SECRET_ID_FILE": cfg.secret_id_file,
+            "SECRETS_KEY_FILE": str(key_path),
+        }
+    )
+    install = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "keystone_secrets.cli",
+            "--backend",
+            "vault",
+            "--db",
+            str(db),
+            "schema",
+            "install",
+        ],
+        cwd=str(_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert install.returncode == 0, install.stderr
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "keystone_secrets.cli",
+            "--backend",
+            "vault",
+            "--db",
+            str(db),
+            "serve",
+            "--listen",
+            f"127.0.0.1:{port}",
+        ],
+        cwd=str(_ROOT),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        deadline = time.time() + 15
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                break
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/healthz", timeout=1) as resp:
+                    if resp.status == 200 and b'"ok"' in resp.read():
+                        return
+            except (urllib.error.URLError, TimeoutError, ConnectionError):
+                time.sleep(0.2)
+        stderr = proc.stderr.read() if proc.stderr else ""
+        stdout = proc.stdout.read() if proc.stdout else ""
+        raise AssertionError(f"serve exited={proc.poll()}\nstdout={stdout}\nstderr={stderr}")
+    finally:
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGTERM)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                os.killpg(proc.pid, signal.SIGKILL)
