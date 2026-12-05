@@ -34,9 +34,12 @@ class IdentityVerifier:
     ) -> None:
         self._issuer = issuer.rstrip("/")
         self._leeway = leeway
+        # PyJWT 2.15 caches a kid with no TTL when cache_keys is set. The 300s
+        # lifespan applies only to the JWK set, so a rotated kid is re-fetched.
         self._client = jwks_client or jwt.PyJWKClient(
             jwks_url,
-            cache_keys=True,
+            cache_keys=False,
+            cache_jwk_set=True,
             lifespan=300,
         )
 

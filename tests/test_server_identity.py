@@ -1,5 +1,6 @@
 import base64
 import json
+import time
 from datetime import datetime, timedelta, timezone
 
 import jwt
@@ -168,3 +169,42 @@ async def test_issuer_trailing_slash(private_key) -> None:
         for token in (plain, slashed):
             person = await verifier.verify(token, audiences=["smoke"])
             assert person.sub == "ann@example.com"
+
+
+async def test_rotated_kid_rejected_after_jwks_refresh(private_key, monkeypatch) -> None:
+    other = ec.generate_private_key(ec.SECP256R1())
+    token = _encode(private_key, _claims())
+
+    class _RecordingJWKClient(jwt.PyJWKClient):
+        def __init__(self, uri: str, **kwargs) -> None:
+            self.kwargs = kwargs
+            super().__init__(uri, **kwargs)
+            self.document: dict = {"keys": []}
+
+        def fetch_data(self) -> dict:
+            return self.document
+
+    monkeypatch.setattr(
+        "keystone_secrets.server.identity.jwt.PyJWKClient",
+        _RecordingJWKClient,
+    )
+
+    for nxt in (_jwks(other, "other-kid"), _jwks(other, _KID)):
+        verifier = IdentityVerifier(
+            jwks_url="https://jwks.invalid/keys.json",
+            issuer=_ISSUER,
+        )
+        client = verifier._client
+        assert isinstance(client, _RecordingJWKClient)
+        assert client.kwargs.get("cache_keys") is False
+        assert client.kwargs.get("cache_jwk_set") is True
+        assert client.kwargs.get("lifespan") == 300
+        client.document = _jwks(private_key, _KID)
+        person = await verifier.verify(token, audiences=["smoke"])
+        assert person.sub == "ann@example.com"
+        client.document = nxt
+        cached = client.jwk_set_cache.jwk_set_with_timestamp
+        assert cached is not None
+        cached.timestamp = time.monotonic() - client.jwk_set_cache.lifespan - 1
+        with pytest.raises(IdentityRejected):
+            await verifier.verify(token, audiences=["smoke"])
