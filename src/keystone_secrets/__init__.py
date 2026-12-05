@@ -1,5 +1,6 @@
 """Keystone shared secret storage library."""
 
+from keystone_secrets._version import __version__
 from keystone_secrets.protocol import (
     Actor,
     AuditEvent,
@@ -22,10 +23,9 @@ from keystone_secrets.protocol import (
     SecretsError,
     SecretStore,
     SecretUnreadable,
+    StoreUnavailable,
     Subject,
 )
-
-__version__ = "0.2.0"
 
 __all__ = [
     "__version__",
@@ -50,5 +50,6 @@ __all__ = [
     "SecretUnreadable",
     "SecretsError",
     "SchemaMissing",
+    "StoreUnavailable",
     "Subject",
 ]

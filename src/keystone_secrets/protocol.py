@@ -65,6 +65,14 @@ class SecretInUse(SecretsError):
 class PermissionDenied(SecretsError):
     """use() caller lacks permission."""
 
+    def __init__(self, message: str = "permission denied", *, code: str | None = None) -> None:
+        self.code = code
+        super().__init__(message)
+
+
+class StoreUnavailable(SecretsError):
+    """Remote store unreachable or returned an unexpected error."""
+
 
 class SecretUnreadable(SecretsError):
     """Ciphertext cannot be opened with the current master key."""
@@ -236,6 +244,7 @@ class Health:
     key: str
     backend: str
     schema_version: int
+    library_version: str = ""
 
 
 @dataclass(frozen=True)

@@ -181,12 +181,15 @@ def audit_from_json(obj: object) -> AuditEvent:
 
 
 def health_to_json(health: Health) -> dict[str, object]:
-    return {
+    payload: dict[str, object] = {
         "status": health.status,
         "key": health.key,
         "backend": health.backend,
         "schema_version": health.schema_version,
     }
+    if health.library_version:
+        payload["library_version"] = health.library_version
+    return payload
 
 
 def health_from_json(obj: object) -> Health:
@@ -197,11 +200,17 @@ def health_from_json(obj: object) -> Health:
     for name in ("status", "key", "backend"):
         if not isinstance(data.get(name), str):
             raise ValueError(f"{name} must be a string")
+    library_version = data.get("library_version", "")
+    if library_version is None:
+        library_version = ""
+    if not isinstance(library_version, str):
+        raise ValueError("library_version must be a string")
     return Health(
         status=data["status"],
         key=data["key"],
         backend=data["backend"],
         schema_version=version,
+        library_version=library_version,
     )
 
 
