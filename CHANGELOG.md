@@ -10,6 +10,7 @@
 - `keystone_secrets.factory.open_store`.
 - CLI `--backend`, `--db`, `SECRETS_BACKEND`, `SECRETS_SQLITE_PATH`, and `audit purge --days N`.
 - Protocol v1 request bodies for bindings, resolve, public updates, and role replacement. `GET /v1/health` accepts any valid token.
+- `keystone_secrets.forms`: one-time form links (`SqliteFormLinks`, `PostgresFormLinks`), ru/en HTML page, `FormHandler` with CSRF, Origin/Host guards, rate limit, and `issued_for` binding.
 
 ### Changed
 
