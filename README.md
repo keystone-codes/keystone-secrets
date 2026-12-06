@@ -274,6 +274,8 @@ token is enough, and the body includes the key, backend, and `library_version` f
 
 ## Container image
 
+Catalog package: `package/`, git tag `secrets-service/vX.Y.Z`.
+
 `ghcr.io/keystone-codes/keystone-secrets` runs as uid `10001`, keeps SQLite data on a `0700`
 `/data` volume, and defaults to `SECRETS_BACKEND=local-sqlite` with
 `SECRETS_SQLITE_PATH=/data/secrets.sqlite3`. The master key file is **required**:
