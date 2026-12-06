@@ -13,11 +13,11 @@ provides:
   container: server
 provision:
   per_consumer: token
-  image: "ghcr.io/keystone-codes/keystone-secrets:0.3.0@sha256:e9b925286f7b112243b0af493d4b54780d8fc0afdaa91b8029cff97cec46e82b"
+  image: "ghcr.io/keystone-codes/keystone-secrets:0.3.0@sha256:78c0463fdd916e6f5355fe9a4434c7dd24c60d3377465f9eff589e21047dd4a1"
   script: provision.sh
 containers:
   server:
-    image: "ghcr.io/keystone-codes/keystone-secrets:0.3.0@sha256:e9b925286f7b112243b0af493d4b54780d8fc0afdaa91b8029cff97cec46e82b"
+    image: "ghcr.io/keystone-codes/keystone-secrets:0.3.0@sha256:78c0463fdd916e6f5355fe9a4434c7dd24c60d3377465f9eff589e21047dd4a1"
     port: 8080
     command: ["serve", "--listen", "0.0.0.0:8080", "--key-env", "SECRETS_MASTER_KEY"]
     env:
