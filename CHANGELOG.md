@@ -4,6 +4,7 @@
 
 ### Added
 
+- Catalog package `secrets-service` 1.0.0 (`package/`).
 - `ValueKeeper` / `LocalKeeper` and `VaultKeeper` (HashiCorp Vault KV v2, AppRole): metadata stays in Postgres or SQLite; values can live in Vault.
 - `factory.open_store("vault", …)` and CLI `--backend vault`.
 - Optional dependency `[vault]` (`httpx`) and Docker image sync with `--extra vault`.

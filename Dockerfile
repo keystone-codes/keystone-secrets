@@ -15,6 +15,7 @@ FROM python:3.12-slim-bookworm@sha256:935c3c5b12357a7e10caa9c1e6ca5692344d97cf22
 RUN apt-get update \
     && apt-get install -y --no-install-recommends tini wget \
     && apt-get install -y --only-upgrade apt libssl3 openssl \
+        libpam-modules libpam-modules-bin libpam0g libpam-runtime libzstd1 zlib1g \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 10001 secrets \
     && useradd --uid 10001 --gid 10001 --home-dir /nonexistent --no-create-home \

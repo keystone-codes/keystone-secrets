@@ -1,0 +1,42 @@
+# The keystone-secrets service as a catalog resource (secrets/v1).
+# The library itself is not a package: services pin it in their own lock files.
+schema_version: 1
+kind: resource
+name: secrets-service
+version: "1.0.0"
+publisher: keystone-codes
+summary: Shared secrets service (keystone-secrets serve) for packages that need secrets/v1.
+homepage: https://github.com/keystone-codes/keystone-secrets/tree/secrets-service/v1.0.0/package
+provides:
+  kind: secrets
+  version: 1
+  container: server
+provision:
+  per_consumer: token
+  image: "ghcr.io/keystone-codes/keystone-secrets:0.3.0@sha256:e9b925286f7b112243b0af493d4b54780d8fc0afdaa91b8029cff97cec46e82b"
+  script: provision.sh
+containers:
+  server:
+    image: "ghcr.io/keystone-codes/keystone-secrets:0.3.0@sha256:e9b925286f7b112243b0af493d4b54780d8fc0afdaa91b8029cff97cec46e82b"
+    port: 8080
+    command: ["serve", "--listen", "0.0.0.0:8080", "--key-env", "SECRETS_MASTER_KEY"]
+    env:
+      - name: SECRETS_BACKEND
+        default: local-sqlite
+      - name: SECRETS_SQLITE_PATH
+        default: /data/secrets.sqlite3
+      - name: SECRETS_IDENTITY_JWKS_URL
+        description: "keystone-mcp JWKS URL this container can reach, for example https://<gateway domain>/.well-known/keystone-identity-jwks.json."
+      - name: SECRETS_IDENTITY_ISSUER
+        description: "keystone-mcp KEYSTONE_MCP_BASE_URL, without the trailing slash."
+    secrets:
+      - name: SECRETS_MASTER_KEY
+        generate:
+          bytes: 32
+    volumes:
+      - name: data
+        path: /data
+    healthcheck:
+      path: /healthz
+      interval: 10s
+      start_period: 20s
